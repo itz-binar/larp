@@ -2411,8 +2411,27 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
+    // ITZBINAR: fewer in play than at the menu, so the title's own threads
+    // keep the processor while the player moves (a waited-for pipeline
+    // still raises its maker, [`boost_maker`]).
+    let workers = play_workers(std::env::var("LARP_PIPELINE_PLAY_THREADS").ok().as_deref(), logical, workers, while_held);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// `LARP_PIPELINE_PLAY_THREADS`: how many workers stay once the title is
+/// past its menu: `low` (a quarter of the logical processors), `medium`
+/// (half), `high` (three quarters) or a number; never more than at the
+/// menu, never fewer than one. Unset: `steady`.
+fn play_workers(value: Option<&str>, logical: usize, steady: usize, while_held: usize) -> usize {
+    let asked = match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some(logical / 4),
+        Some("medium" | "med") => Some(logical / 2),
+        Some("high") => Some(logical * 3 / 4),
+        Some(n) => n.parse::<usize>().ok(),
+        None => None,
+    };
+    asked.map_or(steady, |n| n.clamp(1, while_held.max(1)))
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -3049,6 +3068,17 @@ mod tests {
         let before = s;
         s.step(Seen { regrets: 3, card_use: None });
         assert_eq!(s.limit, before.limit);
+    }
+
+    #[test]
+    fn play_workers_are_fewer_only_when_asked() {
+        assert_eq!(super::play_workers(None, 16, 12, 16), 12);
+        assert_eq!(super::play_workers(Some("medium"), 16, 12, 16), 8);
+        assert_eq!(super::play_workers(Some("low"), 16, 12, 16), 4);
+        assert_eq!(super::play_workers(Some("6"), 16, 12, 16), 6);
+        assert_eq!(super::play_workers(Some("99"), 16, 12, 16), 16);
+        assert_eq!(super::play_workers(Some("0"), 16, 12, 16), 1);
+        assert_eq!(super::play_workers(Some("lots"), 16, 12, 16), 12);
     }
 
     #[test]
