@@ -107,6 +107,14 @@ pub(crate) struct Pending {
     /// The frame a draw or dispatch last asked for it in ([`ready`]): which
     /// made graphics pipelines are given back first ([`evict_pass`]).
     last: AtomicU64,
+    /// In how many windows of [`USE_WINDOW`] frames a draw asked for it:
+    /// a pipeline drawn again and again is kept longer than one drawn once
+    /// ([`pick_evictions`]).
+    uses: AtomicU32,
+    /// The frame the evictor gave it back in (0: never, or already asked
+    /// again): a draw asking for it again soon after counts as a regret,
+    /// which the smart evictor answers by keeping more ([`Smart`]).
+    given_at: AtomicU64,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -158,6 +166,8 @@ impl Pending {
             maker: AtomicU32::new(0),
             made: Slot::new(),
             last: AtomicU64::new(0),
+            uses: AtomicU32::new(0),
+            given_at: AtomicU64::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -180,6 +190,8 @@ impl Pending {
             maker: AtomicU32::new(0),
             made: Slot::new(),
             last: AtomicU64::new(0),
+            uses: AtomicU32::new(0),
+            given_at: AtomicU64::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -356,22 +368,23 @@ impl Pending {
     }
 
     /// Gives back its made graphics pipeline ([`evict_pass`]) if no draw
-    /// asked for it in the last [`EVICT_AGE_FRAMES`]: the slot stands empty
+    /// asked for it in the last `age` frames: the slot stands empty
     /// and the pipeline not queued, so its next draw queues it and it is made
     /// again from its blob. Under the queue's lock, as every queue change: an
     /// ask racing this one finds it either made or not queued, never queued
     /// as made with nothing making it.
-    fn evict(&self, frame: u64) -> bool {
+    fn evict(&self, frame: u64, age: u64) -> bool {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if self.queue_state.load(Ordering::Relaxed) != MAKING
             || !matches!(self.made.get(), Some(Some(_)))
-            || frame.saturating_sub(self.last.load(Ordering::Relaxed)) < EVICT_AGE_FRAMES
+            || frame.saturating_sub(self.last.load(Ordering::Relaxed)) < age
         {
             return false;
         }
         let Some(old) = self.made.take() else { return false };
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         bury(old, frame);
+        self.given_at.store(frame.max(1), Ordering::Relaxed);
         let _ = KEPT_FOR_DRAWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         true
     }
@@ -710,8 +723,12 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.last.load(Ordering::Relaxed) != frame {
+    let before = p.last.load(Ordering::Relaxed);
+    if before != frame {
         p.last.store(frame, Ordering::Relaxed);
+        if before / USE_WINDOW != frame / USE_WINDOW {
+            let _ = p.uses.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        }
     }
     start_evictor();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -727,6 +744,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let given = p.given_at.swap(0, Ordering::Relaxed);
+        if given != 0 && frame.saturating_sub(given) < REGRET_FRAMES {
+            REGRETS.fetch_add(1, Ordering::Relaxed);
+        }
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -1377,15 +1398,53 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Every resident pipeline holds its code in the driver's shader heap; on
 /// NVIDIA that is 512 MiB unless raised (`larp nv-profile`), and a run that
 /// fills it loses the device (0x887A0005). Off unless set: `1`/`on` keeps
-/// [`DEFAULT_EVICT_LIMIT`], a number (1000 or more) keeps that many.
-fn evict_limit() -> Option<usize> {
-    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
-    *LIMIT.get_or_init(|| parse_evict_limit(std::env::var("LARP_EVICT_PIPELINES").ok().as_deref()))
+/// [`DEFAULT_EVICT_LIMIT`], a number (1000 or more) keeps that many, and
+/// `smart` or `smart:<ceiling>` lets [`Smart`] move the limit under that
+/// ceiling with what the run shows (ITZBINAR SMART LRU).
+fn evict_mode() -> Option<EvictMode> {
+    static MODE: OnceLock<Option<EvictMode>> = OnceLock::new();
+    *MODE.get_or_init(|| parse_evict_limit(std::env::var("LARP_EVICT_PIPELINES").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictMode {
+    /// Keep at most this many; always the same.
+    Fixed(usize),
+    /// Never more than this many (the ceiling); how many below it, [`Smart`].
+    Smart(usize),
+}
+
+impl EvictMode {
+    fn ceiling(self) -> usize {
+        match self {
+            Self::Fixed(n) | Self::Smart(n) => n,
+        }
+    }
 }
 
 const DEFAULT_EVICT_LIMIT: usize = 20_000;
-/// A pipeline a draw asked for within this many frames is never given back.
+/// A pipeline a draw asked for within this many frames is never given back
+/// (the fixed limit's age, and where the smart one starts).
 const EVICT_AGE_FRAMES: u64 = 1_800;
+/// The smart evictor's shortest and longest age.
+const SMART_AGE_MIN: u64 = 900;
+const SMART_AGE_MAX: u64 = 9_000;
+/// Past the ceiling, pipelines this old may go: the heap comes first.
+const EMERGENCY_AGE_FRAMES: u64 = 300;
+/// Frames in one window of [`Pending::uses`].
+const USE_WINDOW: u64 = 300;
+/// Each window a pipeline was drawn in counts as this many frames younger
+/// (up to [`HOT_USES`] windows): pipelines of the places the player keeps
+/// coming back to stay in the card.
+const HOT_BONUS_FRAMES: u64 = 150;
+const HOT_USES: u32 = 24;
+/// A given-back pipeline asked for again within this many frames (some ten
+/// minutes at 30 frames a second) is a regret: it should have stayed.
+const REGRET_FRAMES: u64 = 18_000;
+/// At most this many are given back in one pass (two seconds), so the
+/// driver frees them a few at a time and a frame never waits on a crowd of
+/// them coming back at once; past the ceiling, no cap.
+const EVICT_BATCH: usize = 600;
 /// A given-back pipeline is freed only this many frames after (and after
 /// [`GRAVE_MIN`]): by then no draw still holds its `&HostPipeline`.
 const GRAVE_FRAMES: u64 = 16;
@@ -1393,23 +1452,100 @@ const GRAVE_MIN: Duration = Duration::from_secs(5);
 const EVICT_EVERY: Duration = Duration::from_secs(2);
 
 static EVICTED: AtomicU64 = AtomicU64::new(0);
+/// Given-back pipelines a draw asked for again within [`REGRET_FRAMES`].
+static REGRETS: AtomicU64 = AtomicU64::new(0);
+/// The limit the evictor goes by now (0: off).
+static LIMIT_NOW: AtomicU64 = AtomicU64::new(0);
+static SMART_ON: AtomicBool = AtomicBool::new(false);
 
 /// For the performance panel: graphics pipelines resident for draws now,
-/// those given back so far, and the limit (0: eviction off).
-pub(crate) fn resident_counts() -> [u64; 3] {
+/// those given back so far, the limit now (0: eviction off), those given
+/// back and drawn again soon after, and 1 when the limit is the smart one.
+pub(crate) fn resident_counts() -> [u64; 5] {
     [
         KEPT_FOR_DRAWS.load(Ordering::Relaxed),
         EVICTED.load(Ordering::Relaxed),
-        evict_limit().map_or(0, |n| n as u64),
+        LIMIT_NOW.load(Ordering::Relaxed),
+        REGRETS.load(Ordering::Relaxed),
+        u64::from(SMART_ON.load(Ordering::Relaxed)),
     ]
 }
 
-fn parse_evict_limit(value: Option<&str>) -> Option<usize> {
+fn parse_evict_limit(value: Option<&str>) -> Option<EvictMode> {
     let v = value?.trim().to_ascii_lowercase();
+    let count = |n: &str| n.trim().parse::<usize>().ok().filter(|&n| n >= 1_000);
     match v.as_str() {
         "" | "0" | "off" | "false" | "no" => None,
-        "1" | "on" | "true" | "yes" => Some(DEFAULT_EVICT_LIMIT),
-        n => n.parse::<usize>().ok().filter(|&n| n >= 1_000),
+        "1" | "on" | "true" | "yes" => Some(EvictMode::Fixed(DEFAULT_EVICT_LIMIT)),
+        "smart" | "auto" => Some(EvictMode::Smart(DEFAULT_EVICT_LIMIT)),
+        n => match n.strip_prefix("smart") {
+            Some(rest) => count(rest.trim_start_matches([':', '=', ' '])).map(EvictMode::Smart),
+            None => count(n).map(EvictMode::Fixed),
+        },
+    }
+}
+
+/// The smart limit (ITZBINAR SMART LRU): it starts at four fifths of the
+/// ceiling and, every pass, looks at the run:
+/// - regrets (given back, then drawn again within minutes): the places the
+///   player is in need them, so it keeps more and waits longer before
+///   giving back (no hitch from making them again);
+/// - the card's memory near its budget: it keeps fewer;
+/// - a minute with neither: it drifts back to where it started.
+/// It never goes past the ceiling, so the heap stays as safe as with the
+/// fixed limit, nor below a little over half of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Smart {
+    ceiling: usize,
+    floor: usize,
+    home: usize,
+    limit: usize,
+    age: u64,
+    calm: u32,
+}
+
+/// What the smart limit saw in one pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// Regrets since the last pass.
+    regrets: u64,
+    /// The card's memory in use, in hundredths of its budget.
+    card_use: Option<u64>,
+}
+
+impl Smart {
+    fn new(ceiling: usize) -> Self {
+        let home = ceiling * 8 / 10;
+        Self { ceiling, floor: ceiling * 55 / 100, home, limit: home, age: EVICT_AGE_FRAMES, calm: 0 }
+    }
+
+    fn step(&mut self, seen: Seen) {
+        let step = (self.ceiling / 40).max(1);
+        if seen.card_use.is_some_and(|u| u >= 95) {
+            self.limit = self.limit.saturating_sub(step * 2).max(self.floor);
+            self.age = (self.age * 3 / 4).max(SMART_AGE_MIN);
+            self.calm = 0;
+        } else if seen.regrets >= 4 {
+            self.limit = (self.limit + step * if seen.regrets >= 32 { 3 } else { 1 }).min(self.ceiling);
+            self.age = (self.age + 600).min(SMART_AGE_MAX);
+            self.calm = 0;
+        } else {
+            self.calm += 1;
+            if self.calm >= 30 {
+                self.calm = 0;
+                let small = (self.ceiling / 100).max(1);
+                self.limit = match self.limit.cmp(&self.home) {
+                    std::cmp::Ordering::Greater => (self.limit - small).max(self.home),
+                    std::cmp::Ordering::Less => (self.limit + small).min(self.home),
+                    std::cmp::Ordering::Equal => self.limit,
+                };
+                self.age = if self.age > EVICT_AGE_FRAMES {
+                    (self.age - 150).max(EVICT_AGE_FRAMES)
+                } else {
+                    (self.age + 150).min(EVICT_AGE_FRAMES)
+                };
+            }
+        }
     }
 }
 
@@ -1446,17 +1582,35 @@ fn grave_due(buried: u64, elapsed: Duration, frame: u64) -> bool {
     frame.saturating_sub(buried) >= GRAVE_FRAMES && elapsed >= GRAVE_MIN
 }
 
-/// Which `candidates` (index, last frame asked for) to give back for
-/// `resident` to come down to nine tenths of `limit`: those unused longest
-/// first, none asked for within `age` frames.
-fn pick_evictions(mut candidates: Vec<(usize, u64)>, resident: usize, limit: usize, frame: u64, age: u64) -> Vec<usize> {
+/// Which `candidates` (index, last frame asked for, windows used) to give
+/// back for `resident` to come down to nine tenths of `limit`: none asked
+/// for within `age` frames, the coldest first (unused longest, a pipeline
+/// drawn often counting as younger), at most `batch`.
+fn pick_evictions(
+    mut candidates: Vec<(usize, u64, u32)>,
+    resident: usize,
+    limit: usize,
+    frame: u64,
+    age: u64,
+    batch: usize,
+) -> Vec<usize> {
     if resident <= limit {
         return Vec::new();
     }
-    let want = resident - limit * 9 / 10;
-    candidates.retain(|&(_, last)| frame.saturating_sub(last) >= age);
-    candidates.sort_by_key(|&(_, last)| last);
-    candidates.into_iter().take(want).map(|(i, _)| i).collect()
+    let want = (resident - limit * 9 / 10).min(batch);
+    candidates.retain(|&(_, last, _)| frame.saturating_sub(last) >= age);
+    candidates.sort_by_key(|&(_, last, uses)| last + u64::from(uses.min(HOT_USES)) * HOT_BONUS_FRAMES);
+    candidates.into_iter().take(want).map(|(i, _, _)| i).collect()
+}
+
+/// The limit, age and batch of one pass: past the ceiling the heap comes
+/// first (short age, no cap).
+fn pass_rules(limit: usize, age: u64, ceiling: usize, resident: usize) -> (usize, u64, usize) {
+    if resident > ceiling {
+        (limit.min(ceiling), EMERGENCY_AGE_FRAMES, usize::MAX)
+    } else {
+        (limit, age, EVICT_BATCH)
+    }
 }
 
 /// Starts the evictor once, if `LARP_EVICT_PIPELINES` is set and workers
@@ -1466,20 +1620,43 @@ fn start_evictor() {
     if STARTED.get().is_some() {
         return;
     }
-    let Some(limit) = evict_limit() else { return };
+    let Some(mode) = evict_mode() else { return };
     if !workers() {
         return;
     }
     STARTED.get_or_init(|| {
+        let ceiling = mode.ceiling();
+        let mut smart = matches!(mode, EvictMode::Smart(_)).then(|| Smart::new(ceiling));
+        SMART_ON.store(smart.is_some(), Ordering::Relaxed);
+        LIMIT_NOW.store(smart.map_or(ceiling, |s| s.limit) as u64, Ordering::Relaxed);
         tracing::info!(
-            limit,
+            ceiling,
+            smart = smart.is_some(),
             age_frames = EVICT_AGE_FRAMES,
-            "pipelines: graphics pipelines past the limit, unused longest first, are given back and made again at their next draw (LARP_EVICT_PIPELINES)"
+            "pipelines: graphics pipelines past the limit, coldest first, are given back and made again at their next draw (LARP_EVICT_PIPELINES, ITZBINAR SMART LRU)"
         );
         let spawned = std::thread::Builder::new().name("larp-pipeline-evictor".into()).spawn(move || -> () {
+            let mut regrets_seen = 0u64;
             loop {
                 std::thread::sleep(EVICT_EVERY);
-                evict_pass(limit);
+                let (limit, age) = match smart.as_mut() {
+                    Some(s) => {
+                        let regrets = REGRETS.load(Ordering::Relaxed);
+                        let card_use = crate::cardmem::figures()
+                            .filter(|f| f.budget > 0)
+                            .map(|f| f.used.saturating_mul(100) / f.budget);
+                        let before = s.limit;
+                        s.step(Seen { regrets: regrets - regrets_seen, card_use });
+                        regrets_seen = regrets;
+                        if s.limit != before {
+                            tracing::debug!(from = before, to = s.limit, age = s.age, "pipelines: smart limit moved");
+                        }
+                        LIMIT_NOW.store(s.limit as u64, Ordering::Relaxed);
+                        (s.limit, s.age)
+                    }
+                    None => (ceiling, EVICT_AGE_FRAMES),
+                };
+                evict_pass(limit, age, ceiling);
             }
         });
         if let Err(e) = spawned {
@@ -1488,8 +1665,8 @@ fn start_evictor() {
     });
 }
 
-/// One look over the made graphics pipelines ([`evict_limit`]).
-fn evict_pass(limit: usize) {
+/// One look over the made graphics pipelines ([`evict_mode`]).
+fn evict_pass(limit: usize, age: u64, ceiling: usize) {
     let frame = crate::frame::current();
     free_graves(frame);
     let all: Vec<Arc<Pending>> = {
@@ -1506,18 +1683,19 @@ fn evict_pass(limit: usize) {
         // A quad mask variant falls back to its base pipeline while made, and
         // a lasting one's loss stays: neither is given back.
         if p.base.is_none() && !p.lasting() {
-            candidates.push((i, p.last.load(Ordering::Relaxed)));
+            candidates.push((i, p.last.load(Ordering::Relaxed), p.uses.load(Ordering::Relaxed)));
         }
     }
+    let (limit, age, batch) = pass_rules(limit, age, ceiling, resident);
     let mut given = 0u64;
-    for i in pick_evictions(candidates, resident, limit, frame, EVICT_AGE_FRAMES) {
-        if all[i].evict(frame) {
+    for i in pick_evictions(candidates, resident, limit, frame, age, batch) {
+        if all[i].evict(frame, age) {
             given += 1;
         }
     }
     if given > 0 {
         let total = EVICTED.fetch_add(given, Ordering::Relaxed) + given;
-        tracing::info!(given, resident, limit, total, frame, "pipelines: gave back graphics pipelines unused longest");
+        tracing::info!(given, resident, limit, age, total, frame, "pipelines: gave back the coldest graphics pipelines");
     }
 }
 
@@ -2790,30 +2968,78 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 mod tests {
 
     #[test]
-    fn evict_limit_reads_on_off_and_counts() {
+    fn evict_limit_reads_on_off_counts_and_smart() {
+        use super::EvictMode::{Fixed, Smart};
         assert_eq!(super::parse_evict_limit(None), None);
         assert_eq!(super::parse_evict_limit(Some("0")), None);
         assert_eq!(super::parse_evict_limit(Some(" off ")), None);
-        assert_eq!(super::parse_evict_limit(Some("1")), Some(super::DEFAULT_EVICT_LIMIT));
-        assert_eq!(super::parse_evict_limit(Some("ON")), Some(super::DEFAULT_EVICT_LIMIT));
-        assert_eq!(super::parse_evict_limit(Some("30000")), Some(30_000));
+        assert_eq!(super::parse_evict_limit(Some("1")), Some(Fixed(super::DEFAULT_EVICT_LIMIT)));
+        assert_eq!(super::parse_evict_limit(Some("ON")), Some(Fixed(super::DEFAULT_EVICT_LIMIT)));
+        assert_eq!(super::parse_evict_limit(Some("30000")), Some(Fixed(30_000)));
+        assert_eq!(super::parse_evict_limit(Some("smart")), Some(Smart(super::DEFAULT_EVICT_LIMIT)));
+        assert_eq!(super::parse_evict_limit(Some("Smart:24000")), Some(Smart(24_000)));
+        assert_eq!(super::parse_evict_limit(Some("smart=18000")), Some(Smart(18_000)));
         // Below 1000 would give back pipelines a scene draws every frame.
         assert_eq!(super::parse_evict_limit(Some("500")), None);
+        assert_eq!(super::parse_evict_limit(Some("smart:500")), None);
         assert_eq!(super::parse_evict_limit(Some("lots")), None);
     }
 
     #[test]
-    fn evictions_take_the_unused_longest_down_to_nine_tenths() {
+    fn evictions_take_the_coldest_down_to_nine_tenths() {
         // Under the limit: nothing.
-        assert!(super::pick_evictions(vec![(0, 0)], 10, 10, 10_000, 1_800).is_empty());
+        assert!(super::pick_evictions(vec![(0, 0, 0)], 10, 10, 10_000, 1_800, 600).is_empty());
         // 12 resident, limit 10 -> down to 9: 3 given back, oldest first,
         // none asked for in the last 1800 frames.
-        let candidates = vec![(0, 9_000), (1, 100), (2, 5_000), (3, 0), (4, 7_000), (5, 8_500)];
-        let picked = super::pick_evictions(candidates, 12, 10, 10_000, 1_800);
+        let candidates = vec![(0, 9_000, 0), (1, 100, 0), (2, 5_000, 0), (3, 0, 0), (4, 7_000, 0), (5, 8_500, 0)];
+        let picked = super::pick_evictions(candidates, 12, 10, 10_000, 1_800, 600);
         assert_eq!(picked, vec![3, 1, 2]);
         // Fewer old enough than wanted: only those.
-        let picked = super::pick_evictions(vec![(0, 9_000), (1, 100)], 12, 10, 10_000, 1_800);
+        let picked = super::pick_evictions(vec![(0, 9_000, 0), (1, 100, 0)], 12, 10, 10_000, 1_800, 600);
         assert_eq!(picked, vec![1]);
+        // One drawn in many windows counts as younger: the one drawn once goes.
+        let picked = super::pick_evictions(vec![(0, 100, 20), (1, 1_000, 0)], 11, 10, 10_000, 1_800, 600);
+        assert_eq!(picked, vec![1, 0]);
+        let picked = super::pick_evictions(vec![(0, 100, 20), (1, 1_000, 0)], 10 + 1, 10, 10_000, 1_800, 1);
+        assert_eq!(picked, vec![1]);
+    }
+
+    #[test]
+    fn past_the_ceiling_the_heap_comes_first() {
+        assert_eq!(super::pass_rules(16_000, 1_800, 20_000, 15_000), (16_000, 1_800, super::EVICT_BATCH));
+        assert_eq!(
+            super::pass_rules(20_000, 3_000, 20_000, 20_500),
+            (20_000, super::EMERGENCY_AGE_FRAMES, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn smart_limit_keeps_more_on_regrets_fewer_on_pressure_and_stays_bounded() {
+        use super::{Seen, Smart};
+        let mut s = Smart::new(20_000);
+        assert_eq!(s.limit, 16_000);
+        // Regrets: more kept, longer age, never past the ceiling.
+        for _ in 0..100 {
+            s.step(Seen { regrets: 40, card_use: Some(70) });
+        }
+        assert_eq!(s.limit, 20_000);
+        assert_eq!(s.age, super::SMART_AGE_MAX);
+        // The card's memory at its budget: fewer kept, never below the floor.
+        for _ in 0..100 {
+            s.step(Seen { regrets: 0, card_use: Some(97) });
+        }
+        assert_eq!(s.limit, 11_000);
+        assert_eq!(s.age, super::SMART_AGE_MIN);
+        // Calm: back home, slowly.
+        for _ in 0..30 * 600 {
+            s.step(Seen::default());
+        }
+        assert_eq!(s.limit, 16_000);
+        assert_eq!(s.age, super::EVICT_AGE_FRAMES);
+        // A few regrets are noise.
+        let before = s;
+        s.step(Seen { regrets: 3, card_use: None });
+        assert_eq!(s.limit, before.limit);
     }
 
     #[test]

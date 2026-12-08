@@ -607,8 +607,9 @@ pub(crate) fn host_counts() -> [u64; 4] {
 }
 
 /// Graphics pipelines resident for draws, those given back by the evictor,
-/// and its limit (0: off): `make::resident_counts`.
-pub(crate) fn resident_counts() -> [u64; 3] {
+/// its limit now (0: off), those drawn again soon after being given back,
+/// and 1 when the limit is the smart one: `make::resident_counts`.
+pub(crate) fn resident_counts() -> [u64; 5] {
     make::resident_counts()
 }
 

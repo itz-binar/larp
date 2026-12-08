@@ -569,12 +569,17 @@ mod sampler {
             // itzbinar Edition: the graphics pipelines in the card now (the
             // driver keeps each one's code in its shader heap), against the
             // evictor's limit when it is on, and those it gave back so far.
-            let [resident, given, limit] = crate::pipeline::resident_counts();
+            let [resident, given, limit, regrets, smart] = crate::pipeline::resident_counts();
             let resident_text = if limit > 0 { format!("{resident} / {limit}") } else { format!("{resident}") };
             let resident_tone = if limit > 0 && resident > limit { Tone::Fixed } else { Tone::Value };
             rows.push(line("in card", resident_text, resident_tone));
             if limit > 0 {
                 rows.push(line("given back", format!("{given}"), Tone::Now));
+                if smart == 1 {
+                    // The smart limit: how many came back soon after (it
+                    // keeps more when this climbs).
+                    rows.push(line("smart LRU", format!("{regrets} back"), Tone::Value));
+                }
             }
             rows.push(Row { band: Band::Rule, spans: Vec::new() });
             rows.push(Row {
