@@ -179,6 +179,12 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 
 pub(crate) use sampler::frame;
 
+/// The card's busy share of the last counted second, as f32 bits (NaN
+/// when not known): the benchmark's clock reads it (`benchclock`).
+pub(crate) fn busy_bits() -> u32 {
+    BUSY.load(Ordering::Relaxed)
+}
+
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
 pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
@@ -269,6 +275,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        crate::benchclock::frame();
         super::poll_key();
         let size = Size::of(toggles());
         if size == Size::Off {

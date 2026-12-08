@@ -33,6 +33,9 @@ jobs:
       - name: Pipeline tests (make.rs, eviction included)
         run: cargo test -p larp-gpu --lib pipeline::make
 
+      - name: Benchmark tests (larp-hle bench)
+        run: cargo test -p larp-hle --lib bench::
+
       - name: PR #376 PSO blob scoping test (must still pass)
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
