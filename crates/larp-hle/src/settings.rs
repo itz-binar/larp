@@ -774,65 +774,6 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// An option the benchmark can change while the title runs (`crate::bench`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BenchOpt {
-    pub key: &'static str,
-    pub label: &'static str,
-    /// What this run gives the title now: a choice, or the title's own.
-    pub running: Option<usize>,
-    /// The choice nearest the value in effect (ours, else the title's), if known.
-    pub current: Option<usize>,
-    pub choices: Vec<(&'static str, f64)>,
-}
-
-/// The options of `keys` the benchmark can change at once (taking effect
-/// in the title's next update, not at a reset or the next start), in the
-/// order of `keys`; none while the title's update is not hooked or before
-/// its first apply.
-pub fn bench_options(keys: &[&str]) -> Vec<BenchOpt> {
-    let guard = state();
-    let Some(s) = guard.as_ref() else { return Vec::new() };
-    if !s.applied {
-        return Vec::new();
-    }
-    keys.iter()
-        .filter_map(|k| s.opts.iter().find(|o| o.def.key == *k))
-        .filter(|o| o.env.is_none() && o.def.target.in_block() && o.when(s.live) == When::Now)
-        .map(|o| BenchOpt {
-            key: o.def.key,
-            label: o.def.label,
-            running: o.running,
-            current: o.written().or(o.title).and_then(|v| nearest(o.def.choices, v)),
-            choices: o.def.choices.iter().map(|c| (c.text, c.value)).collect(),
-        })
-        .collect()
-}
-
-/// The index of the choice nearest `v`.
-fn nearest(choices: &[larp_game::settings::Choice], v: f64) -> Option<usize> {
-    (0..choices.len()).min_by(|&a, &b| (choices[a].value - v).abs().total_cmp(&(choices[b].value - v).abs()))
-}
-
-/// Gives option `key` the pick `to` in this run only, at the title's next
-/// update, the way the menu does but without writing the file: the
-/// benchmark's trials, and putting each back. Whether it was queued.
-pub fn bench_set(key: &str, to: Option<usize>) -> bool {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return false };
-    let live = s.live;
-    let Some(o) = s.opts.iter_mut().find(|o| o.def.key == key) else { return false };
-    if o.env.is_some() || !o.def.target.in_block() || o.when(live) != When::Now {
-        return false;
-    }
-    if to.is_some_and(|i| i >= o.def.choices.len()) {
-        return false;
-    }
-    o.queued = Some(to);
-    QUEUED.store(true, Ordering::Release);
-    true
-}
-
 /// Where the title keeps its world LOD scale, in the image
 /// (`larp_game::hooks::LodScale`).
 pub fn lod_scale_at(at: usize) {

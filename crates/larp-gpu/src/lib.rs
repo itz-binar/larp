@@ -17,7 +17,6 @@
 
 mod submitzones;
 pub mod framewaits;
-pub mod benchclock;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
