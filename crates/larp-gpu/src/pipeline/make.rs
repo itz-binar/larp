@@ -31,12 +31,68 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// A value set once, like a `OnceLock`, that can also be taken back out
+/// ([`Slot::take`]): a made graphics pipeline is given back so that the
+/// driver frees its code ([`Pending::evict`]), and made again from its blob
+/// at its next draw.
+///
+/// A taken value is not freed at once: it goes to [`GRAVES`], and is freed
+/// [`GRAVE_FRAMES`] frames (and [`GRAVE_MIN`]) later, so a reference from
+/// [`Slot::get`] lives longer than the draw that holds it. The GPU's own use
+/// is covered apart from this: each list keeps the D3D12 pipeline it binds
+/// (`HostList::keep`) until the GPU is done with it.
+pub(crate) struct Slot<T> {
+    ptr: AtomicPtr<T>,
+    _owns: std::marker::PhantomData<Box<T>>,
+}
+
+impl<T> Slot<T> {
+    pub(crate) const fn new() -> Self {
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), _owns: std::marker::PhantomData }
+    }
+
+    pub(crate) fn get(&self) -> Option<&T> {
+        let p = self.ptr.load(Ordering::Acquire);
+        // SAFETY: a set value is only freed by its slot's drop, or (taken)
+        // from the graveyard long after any draw that read it here is done.
+        unsafe { p.as_ref() }
+    }
+
+    /// Sets the value unless one is set; gives it back if one was.
+    pub(crate) fn set(&self, value: T) -> Result<(), T> {
+        let new = Box::into_raw(Box::new(value));
+        match self.ptr.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            // SAFETY: `new` came from `Box::into_raw` above and was not stored.
+            Err(_) => Err(*unsafe { Box::from_raw(new) }),
+        }
+    }
+
+    /// Takes the value out: the slot stands empty, as before its setting.
+    fn take(&self) -> Option<Box<T>> {
+        let p = self.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a non-null value came from `Box::into_raw` in `set`, and the
+        // swap leaves no other owner.
+        (!p.is_null()).then(|| unsafe { Box::from_raw(p) })
+    }
+}
+
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        let p = *self.ptr.get_mut();
+        if !p.is_null() {
+            // SAFETY: as in `take`; nothing else can reach a slot being dropped.
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -47,7 +103,10 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Slot<Option<HostPipeline>>,
+    /// The frame a draw or dispatch last asked for it in ([`ready`]): which
+    /// made graphics pipelines are given back first ([`evict_pass`]).
+    last: AtomicU64,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -97,7 +156,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Slot::new(),
+            last: AtomicU64::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -118,7 +178,8 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Slot::new(),
+            last: AtomicU64::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -291,6 +352,27 @@ impl Pending {
         }
         self.warmed.store(true, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
+    }
+
+    /// Gives back its made graphics pipeline ([`evict_pass`]) if no draw
+    /// asked for it in the last [`EVICT_AGE_FRAMES`]: the slot stands empty
+    /// and the pipeline not queued, so its next draw queues it and it is made
+    /// again from its blob. Under the queue's lock, as every queue change: an
+    /// ask racing this one finds it either made or not queued, never queued
+    /// as made with nothing making it.
+    fn evict(&self, frame: u64) -> bool {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.queue_state.load(Ordering::Relaxed) != MAKING
+            || !matches!(self.made.get(), Some(Some(_)))
+            || frame.saturating_sub(self.last.load(Ordering::Relaxed)) < EVICT_AGE_FRAMES
+        {
+            return false;
+        }
+        let Some(old) = self.made.take() else { return false };
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        bury(old, frame);
+        let _ = KEPT_FOR_DRAWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         true
     }
 
@@ -628,6 +710,10 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    if p.last.load(Ordering::Relaxed) != frame {
+        p.last.store(frame, Ordering::Relaxed);
+    }
+    start_evictor();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -1284,6 +1370,145 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// `LARP_EVICT_PIPELINES`: how many made graphics pipelines may stay
+/// resident before those unused longest are given back ([`evict_pass`]).
+/// Every resident pipeline holds its code in the driver's shader heap; on
+/// NVIDIA that is 512 MiB unless raised (`larp nv-profile`), and a run that
+/// fills it loses the device (0x887A0005). Off unless set: `1`/`on` keeps
+/// [`DEFAULT_EVICT_LIMIT`], a number (1000 or more) keeps that many.
+fn evict_limit() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| parse_evict_limit(std::env::var("LARP_EVICT_PIPELINES").ok().as_deref()))
+}
+
+const DEFAULT_EVICT_LIMIT: usize = 20_000;
+/// A pipeline a draw asked for within this many frames is never given back.
+const EVICT_AGE_FRAMES: u64 = 1_800;
+/// A given-back pipeline is freed only this many frames after (and after
+/// [`GRAVE_MIN`]): by then no draw still holds its `&HostPipeline`.
+const GRAVE_FRAMES: u64 = 16;
+const GRAVE_MIN: Duration = Duration::from_secs(5);
+const EVICT_EVERY: Duration = Duration::from_secs(2);
+
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_evict_limit(value: Option<&str>) -> Option<usize> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(DEFAULT_EVICT_LIMIT),
+        n => n.parse::<usize>().ok().filter(|&n| n >= 1_000),
+    }
+}
+
+/// Given-back host pipelines, with the frame and time they were taken out.
+struct Grave {
+    _pipeline: Box<Option<HostPipeline>>,
+    frame: u64,
+    at: Instant,
+}
+// SAFETY: D3D12 objects are free-threaded (as for `Pending`); a grave is
+// only dropped, on the evictor's thread.
+unsafe impl Send for Grave {}
+
+static GRAVES: Mutex<Vec<Grave>> = Mutex::new(Vec::new());
+
+fn bury(pipeline: Box<Option<HostPipeline>>, frame: u64) {
+    GRAVES.lock().unwrap_or_else(|e| e.into_inner()).push(Grave { _pipeline: pipeline, frame, at: Instant::now() });
+}
+
+/// Frees the graves old enough, outside the lock.
+fn free_graves(frame: u64) {
+    let old: Vec<Grave> = {
+        let mut graves = GRAVES.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, keep) = std::mem::take(&mut *graves)
+            .into_iter()
+            .partition(|g| grave_due(g.frame, g.at.elapsed(), frame));
+        *graves = keep;
+        old
+    };
+    drop(old);
+}
+
+fn grave_due(buried: u64, elapsed: Duration, frame: u64) -> bool {
+    frame.saturating_sub(buried) >= GRAVE_FRAMES && elapsed >= GRAVE_MIN
+}
+
+/// Which `candidates` (index, last frame asked for) to give back for
+/// `resident` to come down to nine tenths of `limit`: those unused longest
+/// first, none asked for within `age` frames.
+fn pick_evictions(mut candidates: Vec<(usize, u64)>, resident: usize, limit: usize, frame: u64, age: u64) -> Vec<usize> {
+    if resident <= limit {
+        return Vec::new();
+    }
+    let want = resident - limit * 9 / 10;
+    candidates.retain(|&(_, last)| frame.saturating_sub(last) >= age);
+    candidates.sort_by_key(|&(_, last)| last);
+    candidates.into_iter().take(want).map(|(i, _)| i).collect()
+}
+
+/// Starts the evictor once, if `LARP_EVICT_PIPELINES` is set and workers
+/// make the pipelines (a given-back one is made again through the queue).
+fn start_evictor() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.get().is_some() {
+        return;
+    }
+    let Some(limit) = evict_limit() else { return };
+    if !workers() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        tracing::info!(
+            limit,
+            age_frames = EVICT_AGE_FRAMES,
+            "pipelines: graphics pipelines past the limit, unused longest first, are given back and made again at their next draw (LARP_EVICT_PIPELINES)"
+        );
+        let spawned = std::thread::Builder::new().name("larp-pipeline-evictor".into()).spawn(move || -> () {
+            loop {
+                std::thread::sleep(EVICT_EVERY);
+                evict_pass(limit);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "pipelines: the evictor did not start");
+        }
+    });
+}
+
+/// One look over the made graphics pipelines ([`evict_limit`]).
+fn evict_pass(limit: usize) {
+    let frame = crate::frame::current();
+    free_graves(frame);
+    let all: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    };
+    let mut resident = 0usize;
+    let mut candidates = Vec::new();
+    for (i, p) in all.iter().enumerate() {
+        if p.computes() || !matches!(p.made.get(), Some(Some(_))) {
+            continue;
+        }
+        resident += 1;
+        // A quad mask variant falls back to its base pipeline while made, and
+        // a lasting one's loss stays: neither is given back.
+        if p.base.is_none() && !p.lasting() {
+            candidates.push((i, p.last.load(Ordering::Relaxed)));
+        }
+    }
+    let mut given = 0u64;
+    for i in pick_evictions(candidates, resident, limit, frame, EVICT_AGE_FRAMES) {
+        if all[i].evict(frame) {
+            given += 1;
+        }
+    }
+    if given > 0 {
+        let total = EVICTED.fetch_add(given, Ordering::Relaxed) + given;
+        tracing::info!(given, resident, limit, total, frame, "pipelines: gave back graphics pipelines unused longest");
+    }
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2526,6 +2751,56 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn evict_limit_reads_on_off_and_counts() {
+        assert_eq!(super::parse_evict_limit(None), None);
+        assert_eq!(super::parse_evict_limit(Some("0")), None);
+        assert_eq!(super::parse_evict_limit(Some(" off ")), None);
+        assert_eq!(super::parse_evict_limit(Some("1")), Some(super::DEFAULT_EVICT_LIMIT));
+        assert_eq!(super::parse_evict_limit(Some("ON")), Some(super::DEFAULT_EVICT_LIMIT));
+        assert_eq!(super::parse_evict_limit(Some("30000")), Some(30_000));
+        // Below 1000 would give back pipelines a scene draws every frame.
+        assert_eq!(super::parse_evict_limit(Some("500")), None);
+        assert_eq!(super::parse_evict_limit(Some("lots")), None);
+    }
+
+    #[test]
+    fn evictions_take_the_unused_longest_down_to_nine_tenths() {
+        // Under the limit: nothing.
+        assert!(super::pick_evictions(vec![(0, 0)], 10, 10, 10_000, 1_800).is_empty());
+        // 12 resident, limit 10 -> down to 9: 3 given back, oldest first,
+        // none asked for in the last 1800 frames.
+        let candidates = vec![(0, 9_000), (1, 100), (2, 5_000), (3, 0), (4, 7_000), (5, 8_500)];
+        let picked = super::pick_evictions(candidates, 12, 10, 10_000, 1_800);
+        assert_eq!(picked, vec![3, 1, 2]);
+        // Fewer old enough than wanted: only those.
+        let picked = super::pick_evictions(vec![(0, 9_000), (1, 100)], 12, 10, 10_000, 1_800);
+        assert_eq!(picked, vec![1]);
+    }
+
+    #[test]
+    fn graves_wait_frames_and_time() {
+        use std::time::Duration;
+        assert!(!super::grave_due(100, Duration::from_secs(60), 110));
+        assert!(!super::grave_due(100, Duration::from_secs(1), 200));
+        assert!(super::grave_due(100, super::GRAVE_MIN, 100 + super::GRAVE_FRAMES));
+    }
+
+    #[test]
+    fn slot_sets_once_and_takes_back() {
+        let slot = super::Slot::<u32>::new();
+        assert!(slot.get().is_none());
+        assert_eq!(slot.set(1), Ok(()));
+        assert_eq!(slot.set(2), Err(2));
+        assert_eq!(slot.get(), Some(&1));
+        assert_eq!(slot.take().map(|b| *b), Some(1));
+        assert!(slot.get().is_none());
+        assert!(slot.take().is_none());
+        // Empty again: it can be set again, as a pipeline made again.
+        assert_eq!(slot.set(3), Ok(()));
+        assert_eq!(slot.get(), Some(&3));
+    }
     use super::*;
 
     #[test]

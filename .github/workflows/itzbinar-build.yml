@@ -1,0 +1,48 @@
+name: itzbinar build (larp.exe)
+
+# Builds larp.exe from this fork's itzbinar branches on GitHub's Windows
+# machines and keeps it as a download (Actions > this run > Artifacts).
+on:
+  push:
+    branches: ['itzbinar-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: itzbinar-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows build, pipeline tests, larp.exe
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (rust-toolchain.toml picks the version)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pipeline tests (make.rs, eviction included)
+        run: cargo test -p larp-gpu --lib pipeline::make
+
+      - name: PR #376 PSO blob scoping test (must still pass)
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Build release larp.exe
+        run: cargo build --release -p larp
+
+      - name: Upload larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-itzbinar-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 30
+          if-no-files-found: error
