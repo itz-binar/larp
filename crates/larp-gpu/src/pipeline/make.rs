@@ -1637,6 +1637,7 @@ fn start_evictor() {
         );
         let spawned = std::thread::Builder::new().name("larp-pipeline-evictor".into()).spawn(move || -> () {
             let mut regrets_seen = 0u64;
+            let mut passes = 0u64;
             loop {
                 std::thread::sleep(EVICT_EVERY);
                 let (limit, age) = match smart.as_mut() {
@@ -1656,7 +1657,13 @@ fn start_evictor() {
                     }
                     None => (ceiling, EVICT_AGE_FRAMES),
                 };
-                evict_pass(limit, age, ceiling);
+                let resident = evict_pass(limit, age, ceiling);
+                passes += 1;
+                // Once a minute: the launcher reads the last of these after a
+                // Device Lost and sets the next run's ceiling under it.
+                if passes % 30 == 0 {
+                    tracing::info!(resident, limit, ceiling, "pipelines: in card (ITZBINAR)");
+                }
             }
         });
         if let Err(e) = spawned {
@@ -1665,8 +1672,9 @@ fn start_evictor() {
     });
 }
 
-/// One look over the made graphics pipelines ([`evict_mode`]).
-fn evict_pass(limit: usize, age: u64, ceiling: usize) {
+/// One look over the made graphics pipelines ([`evict_mode`]); how many
+/// were resident.
+fn evict_pass(limit: usize, age: u64, ceiling: usize) -> usize {
     let frame = crate::frame::current();
     free_graves(frame);
     let all: Vec<Arc<Pending>> = {
@@ -1697,6 +1705,7 @@ fn evict_pass(limit: usize, age: u64, ceiling: usize) {
         let total = EVICTED.fetch_add(given, Ordering::Relaxed) + given;
         tracing::info!(given, resident, limit, age, total, frame, "pipelines: gave back the coldest graphics pipelines");
     }
+    resident
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
