@@ -566,7 +566,25 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // itzbinar Edition: the graphics pipelines in the card now (the
+            // driver keeps each one's code in its shader heap), against the
+            // evictor's limit when it is on, and those it gave back so far.
+            let [resident, given, limit] = crate::pipeline::resident_counts();
+            let resident_text = if limit > 0 { format!("{resident} / {limit}") } else { format!("{resident}") };
+            let resident_tone = if limit > 0 && resident > limit { Tone::Fixed } else { Tone::Value };
+            rows.push(line("in card", resident_text, resident_tone));
+            if limit > 0 {
+                rows.push(line("given back", format!("{given}"), Tone::Now));
+            }
+            rows.push(Row { band: Band::Rule, spans: Vec::new() });
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, "ITZBINAR EDITION", Tone::Rgb(BRAND))],
+            });
             Panel { columns: COLUMNS, rows }
         }
     }
+
+    /// The itzbinar Edition's violet.
+    const BRAND: [u8; 3] = [170, 120, 255];
 }

@@ -606,6 +606,12 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Graphics pipelines resident for draws, those given back by the evictor,
+/// and its limit (0: off): `make::resident_counts`.
+pub(crate) fn resident_counts() -> [u64; 3] {
+    make::resident_counts()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

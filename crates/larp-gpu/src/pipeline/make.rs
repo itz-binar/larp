@@ -1394,6 +1394,16 @@ const EVICT_EVERY: Duration = Duration::from_secs(2);
 
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 
+/// For the performance panel: graphics pipelines resident for draws now,
+/// those given back so far, and the limit (0: eviction off).
+pub(crate) fn resident_counts() -> [u64; 3] {
+    [
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        EVICTED.load(Ordering::Relaxed),
+        evict_limit().map_or(0, |n| n as u64),
+    ]
+}
+
 fn parse_evict_limit(value: Option<&str>) -> Option<usize> {
     let v = value?.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -1961,6 +1971,14 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     Panel {
         columns: COLUMNS,
         rows: vec![
+            // itzbinar Edition: its name over the count, larp's credit at the right.
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: "ITZBINAR EDITION".into(), tone: Tone::Rgb([170, 120, 255]) },
+                    Span { column: COLUMNS.saturating_sub(4), text: "larp".into(), tone: Tone::Dim },
+                ],
+            },
             Row {
                 band: Band::Plain,
                 spans: vec![
@@ -1968,11 +1986,30 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: gradient_parts(filled), mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)
 }
+
+/// The progress bar's filled length as parts running from cyan to violet
+/// (itzbinar Edition): [`GRADIENT_STEPS`] parts, together `filled` long.
+fn gradient_parts(filled: u16) -> Vec<(u16, [u8; 3])> {
+    const FROM: [u8; 3] = [0, 212, 255];
+    const TO: [u8; 3] = [150, 80, 255];
+    let n = GRADIENT_STEPS as u32;
+    (0..n)
+        .map(|k| {
+            let len = (u32::from(filled) * (k + 1) / n - u32::from(filled) * k / n) as u16;
+            let t = k as f32 / (n - 1) as f32;
+            let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+            (len, [mix(FROM[0], TO[0]), mix(FROM[1], TO[1]), mix(FROM[2], TO[2])])
+        })
+        .filter(|&(len, _)| len > 0)
+        .collect()
+}
+
+const GRADIENT_STEPS: u16 = 12;
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2785,6 +2822,19 @@ mod tests {
         assert!(!super::grave_due(100, Duration::from_secs(60), 110));
         assert!(!super::grave_due(100, Duration::from_secs(1), 200));
         assert!(super::grave_due(100, super::GRAVE_MIN, 100 + super::GRAVE_FRAMES));
+    }
+
+    #[test]
+    fn progress_gradient_covers_the_filled_length() {
+        for filled in [0u16, 1, 11, 12, 1000, 32_767, u16::MAX] {
+            let parts = super::gradient_parts(filled);
+            let total: u32 = parts.iter().map(|&(len, _)| u32::from(len)).sum();
+            assert_eq!(total, u32::from(filled), "filled {filled}");
+        }
+        let parts = super::gradient_parts(u16::MAX);
+        assert_eq!(parts.len(), usize::from(super::GRADIENT_STEPS));
+        assert_eq!(parts[0].1, [0, 212, 255]);
+        assert_eq!(parts[parts.len() - 1].1, [150, 80, 255]);
     }
 
     #[test]

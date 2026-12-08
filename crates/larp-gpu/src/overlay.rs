@@ -290,22 +290,23 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
+// itzbinar Edition: a deep navy panel, a cyan border, a violet title band.
+const BACKGROUND: [u8; 3] = [10, 14, 26];
+const BORDER: [u8; 3] = [0, 168, 214];
+const TITLE_BAND: [u8; 3] = [38, 24, 78];
+const SELECTED_BAND: [u8; 3] = [16, 70, 112];
+const RULE: [u8; 3] = [42, 54, 84];
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [242, 245, 252],
+        Tone::Text => [214, 222, 236],
+        Tone::Dim => [124, 136, 162],
+        Tone::Value => [64, 214, 255],
+        Tone::Fixed => [255, 190, 90],
+        Tone::Now => [90, 228, 150],
+        Tone::Later => [186, 140, 255],
         Tone::Rgb(colour) => colour,
     }
 }
