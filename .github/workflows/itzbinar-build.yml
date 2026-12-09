@@ -1,4 +1,4 @@
-name: itzbinar build (larp.exe)
+name: itzbinar build (KRD.exe)
 
 # Builds larp.exe from this fork's itzbinar branches on GitHub's Windows
 # machines and keeps it as a download (Actions > this run > Artifacts).
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Windows build, pipeline tests, larp.exe
+    name: Windows build, pipeline tests, KRD.exe
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
