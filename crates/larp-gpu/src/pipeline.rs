@@ -613,6 +613,12 @@ pub(crate) fn resident_counts() -> [u64; 5] {
     make::resident_counts()
 }
 
+/// ITZBINAR FORESIGHT, when on: pipelines made in time for their first
+/// draw, those still being made at it, and those started (`make::foresight_counts`).
+pub(crate) fn foresight_counts() -> Option<[u64; 3]> {
+    make::foresight_counts()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

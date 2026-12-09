@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod foresight;
+
 /// A value set once, like a `OnceLock`, that can also be taken back out
 /// ([`Slot::take`]): a made graphics pipeline is given back so that the
 /// driver frees its code ([`Pending::evict`]), and made again from its blob
@@ -139,6 +141,15 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Where the title created it among all it created (`u64::MAX`: not
+    /// noted): its siblings for ITZBINAR FORESIGHT ([`foresight`]).
+    born: AtomicU64,
+    /// Started by FORESIGHT and not asked for by a draw yet: kept once made,
+    /// and given back first.
+    predicted: AtomicBool,
+    /// Started by FORESIGHT and not taken by a maker yet: no part of the
+    /// queue's count (its progress bar).
+    fs_pending: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -176,6 +187,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            born: AtomicU64::new(u64::MAX),
+            predicted: AtomicBool::new(false),
+            fs_pending: AtomicBool::new(false),
         }
     }
 
@@ -200,6 +214,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            born: AtomicU64::new(u64::MAX),
+            predicted: AtomicBool::new(false),
+            fs_pending: AtomicBool::new(false),
         }
     }
 
@@ -216,6 +233,9 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        if self.fs_pending.swap(false, Ordering::Relaxed) {
+            foresight::in_flight_done();
+        }
         if self.made.get().is_some() {
             return;
         }
@@ -268,7 +288,9 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        // Started by FORESIGHT for a draw expected soon: kept like a drawn one.
+        let predicted = !compute && self.predicted.load(Ordering::Relaxed);
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world || predicted;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -389,6 +411,9 @@ impl Pending {
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         bury(old, frame);
         self.given_at.store(frame.max(1), Ordering::Relaxed);
+        if self.predicted.swap(false, Ordering::Relaxed) {
+            foresight::unused();
+        }
         let _ = KEPT_FOR_DRAWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         true
     }
@@ -864,11 +889,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
         }
+        if p.predicted.swap(false, Ordering::Relaxed) {
+            foresight::asked_predicted(p.made.get().is_some());
+        }
+        // Its likely followers start on the workers before this draw waits.
+        foresight::foresee(p);
     }
     if p.made.get().is_none() {
         let given = p.given_at.swap(0, Ordering::Relaxed);
         if given != 0 && frame.saturating_sub(given) < REGRET_FRAMES {
             REGRETS.fetch_add(1, Ordering::Relaxed);
+        }
+        if given != 0 {
+            foresight::foresee(p);
         }
         start(p, REQUESTED);
         match budgeted_wait(
@@ -1593,6 +1626,13 @@ pub(crate) fn resident_counts() -> [u64; 5] {
     ]
 }
 
+/// For the performance panel, with ITZBINAR FORESIGHT on: pipelines it
+/// made in time for their first draw, those still being made at it, and
+/// those it started.
+pub(crate) fn foresight_counts() -> Option<[u64; 3]> {
+    foresight::counts()
+}
+
 fn parse_evict_limit(value: Option<&str>) -> Option<EvictMode> {
     let v = value?.trim().to_ascii_lowercase();
     let count = |n: &str| n.trim().parse::<usize>().ok().filter(|&n| n >= 1_000);
@@ -1858,6 +1898,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    foresight::born(&p);
     // The world's load (after the menu's hold, before the render phases):
     // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
@@ -2397,9 +2438,11 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Started by FORESIGHT ([`foresight`]): behind every ask, ahead of the queued.
+const PREDICTED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
@@ -2409,6 +2452,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    predicted: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -2417,6 +2461,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            predicted: VecDeque::new(),
         }
     }
 
@@ -2427,6 +2472,11 @@ impl Queue {
         if prev >= priority {
             return None;
         }
+        // One FORESIGHT started and a draw asks for now: counted in the
+        // queue from here, as any ask.
+        if prev == PREDICTED && p.fs_pending.swap(false, Ordering::Relaxed) {
+            foresight::in_flight_done();
+        }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -2435,7 +2485,21 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        Some(prev == NOT_QUEUED || prev == PREDICTED)
+    }
+
+    /// Queues `p` for FORESIGHT, behind every ask and ahead of the queued,
+    /// if nothing has queued or made it: whether it did. Not in the queue's
+    /// count ([`Pending::fs_pending`]).
+    fn predict(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED || p.made.get().is_some() {
+            return false;
+        }
+        p.queue_state.store(PREDICTED, Ordering::Relaxed);
+        p.predicted.store(true, Ordering::Relaxed);
+        p.fs_pending.store(true, Ordering::Relaxed);
+        self.predicted.push_back(p.clone());
+        true
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -2446,6 +2510,10 @@ impl Queue {
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
         let p = requested
+            .or_else(|| {
+                std::iter::from_fn(|| self.predicted.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == PREDICTED)
+            })
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
@@ -2485,6 +2553,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         AVAILABLE.notify_one();
     }
+}
+
+/// FORESIGHT: queues `q` for the workers ([`Queue::predict`]), its last ask
+/// set to `frame` so the evictor leaves it for a while; whether it did.
+fn predict(q: &Arc<Pending>, frame: u64) -> bool {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.predict(q) {
+        return false;
+    }
+    q.last.store(frame, Ordering::Relaxed);
+    AVAILABLE.notify_one();
+    true
 }
 
 fn next(worker: usize) -> Arc<Pending> {
@@ -2657,6 +2737,8 @@ fn workers() -> bool {
                         }
                         let asked = Instant::now();
                         let p = next(i);
+                        // One FORESIGHT started is no part of the queue's count.
+                        let foreseen = p.fs_pending.load(Ordering::Relaxed);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2689,7 +2771,9 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        if !foreseen {
+                            finished();
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -3418,6 +3502,33 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn foresight_queues_behind_asks_ahead_of_the_rest_and_counts_once_asked() {
+        let mut queue = Queue::new();
+        let [v1, c1, f1, r1, f2] = [
+            pending("vertex", "v1"),
+            pending("compute", "c1"),
+            pending("vertex", "f1"),
+            pending("vertex", "r1"),
+            pending("vertex", "f2"),
+        ];
+        assert_eq!(queue.push(&v1, QUEUED), Some(true));
+        assert_eq!(queue.push(&c1, QUEUED), Some(true));
+        assert!(queue.predict(&f1));
+        assert!(queue.predict(&f2));
+        // Only one not queued yet: v1 is queued already.
+        assert!(!queue.predict(&v1));
+        assert!(!queue.predict(&f1));
+        assert!(f1.predicted.load(Ordering::Relaxed) && f1.fs_pending.load(Ordering::Relaxed));
+        // Queued again in the background changes nothing; a draw's ask
+        // counts it as new in the queue and ends its being foreseen.
+        assert_eq!(queue.push(&f2, QUEUED), None);
+        assert_eq!(queue.push(&f2, REQUESTED), Some(true));
+        assert!(!f2.fs_pending.load(Ordering::Relaxed));
+        assert_eq!(queue.push(&r1, REQUESTED), Some(true));
+        assert_eq!(drained(&mut queue), ["f2", "r1", "f1", "c1", "v1"]);
     }
 
     #[test]

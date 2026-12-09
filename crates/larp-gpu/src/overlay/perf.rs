@@ -590,6 +590,11 @@ mod sampler {
                     rows.push(line("smart LRU", format!("{regrets} back"), Tone::Value));
                 }
             }
+            // ITZBINAR FORESIGHT: pipelines made ahead and ready at their
+            // first draw (each one a wait the frame did not have).
+            if let Some([ready, _late, _started]) = crate::pipeline::foresight_counts() {
+                rows.push(line("foresight", format!("{ready} ready"), Tone::Value));
+            }
             rows.push(Row { band: Band::Rule, spans: Vec::new() });
             rows.push(Row {
                 band: Band::Plain,
