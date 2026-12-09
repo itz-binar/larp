@@ -106,8 +106,8 @@ const SENS_STEPS: &[f32] = &[
 ];
 
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
-#[derive(Clone, Copy, Debug)]
-enum ControlRow {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlRow {
     Profile,
     Enabled,
     Sensitivity,
@@ -119,7 +119,7 @@ enum ControlRow {
     ResetDefaults,
 }
 
-fn control_rows() -> Vec<ControlRow> {
+pub(super) fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::Profile,
         ControlRow::Enabled,
@@ -632,7 +632,7 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-fn control_choice_count(row: ControlRow) -> usize {
+pub(super) fn control_choice_count(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled
         | ControlRow::InvertY
@@ -645,7 +645,7 @@ fn control_choice_count(row: ControlRow) -> usize {
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+pub(super) fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
@@ -666,7 +666,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
-fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
+pub(super) fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
@@ -700,7 +700,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     }
 }
 
-fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+pub(super) fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
@@ -812,6 +812,19 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
 /// preference at title startup, so the row is marked as restart-required.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
+}
+
+/// Listens for the key to bind to control `control_idx` (`mouse::CONTROLS`): the next key or
+/// mouse button pressed after Enter is let go (the menu's input, above).
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some(larp_core::i18n::text("look.keys.listen_help").to_owned());
+}
+
+/// The control whose key is being listened for, if one is.
+pub(super) fn rebinding(s: &State) -> Option<usize> {
+    s.menu.rebind.map(|r| r.control_idx)
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
@@ -1032,7 +1045,7 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+pub(super) fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
         ControlRow::Profile => (

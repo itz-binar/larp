@@ -40,7 +40,7 @@ jobs:
         run: |
           cargo test -p larp-hle --lib look_picture -- --ignored
           python -m pip install --quiet pillow
-          python .github/scripts/png_to_log.py "$LARP_MENU_SHOT" MENU "$LARP_MENU_SHOT.reset.ppm" RESET
+          python .github/scripts/png_to_log.py "$LARP_MENU_SHOT" MENU "$LARP_MENU_SHOT.reset.ppm" RESET "$LARP_MENU_SHOT.keys.ppm" KEYS
 
       - name: Panel pictures (F9), as PNG in the log
         shell: bash

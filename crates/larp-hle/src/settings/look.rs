@@ -61,6 +61,9 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// A row of the keys' tab: an index into `menu::control_rows` (the layout, mouse and
+    /// keyboard on or off, a key binding, putting the bindings back).
+    Key(usize),
 }
 
 struct Section {
@@ -204,6 +207,29 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    // The keys: the layout and each binding, after the controls (the classic panel's page, here).
+    {
+        let mut setup = Vec::new();
+        let mut binds = Vec::new();
+        for (i, row) in menu::control_rows().into_iter().enumerate() {
+            match row {
+                menu::ControlRow::Profile | menu::ControlRow::Enabled | menu::ControlRow::ResetDefaults => setup.push(Item::Key(i)),
+                menu::ControlRow::Bind(_) => binds.push(Item::Key(i)),
+                _ => {}
+            }
+        }
+        let at = tabs.iter().position(|t| t.name == "look.tab.controls").map_or(tabs.len(), |p| p + 1);
+        tabs.insert(
+            at,
+            Tab {
+                name: "look.tab.keys",
+                sections: vec![
+                    Section { title: "look.section.keys_setup", items: setup },
+                    Section { title: "look.section.keys_bind", items: binds },
+                ],
+            },
+        );
+    }
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -250,6 +276,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Key(i) => match menu::control_rows().get(i).copied() {
+            Some(menu::ControlRow::Bind(_) | menu::ControlRow::ResetDefaults) | None => None,
+            Some(row) => Some((menu::control_choice_count(row), menu::control_current_edit_idx(row))),
+        },
         _ => None,
     }
 }
@@ -287,6 +317,11 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::Key(i) => {
+            if let Some(row) = menu::control_rows().get(i).copied() {
+                menu::apply_control_edit(s, row, to);
+            }
+        }
         Item::Restart | Item::Export | Item::Import => {}
     }
 }
@@ -301,6 +336,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let keys_armed = s.menu.note.as_deref() == Some(t("look.keys.reset_again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -441,6 +477,34 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(&Item::Key(i)) => match menu::control_rows().get(i).copied() {
+                Some(menu::ControlRow::Bind(control)) => {
+                    if act & CONFIRM != 0 {
+                        menu::start_rebind(s, control);
+                    }
+                }
+                Some(menu::ControlRow::ResetDefaults) => {
+                    if act & CONFIRM != 0 {
+                        if keys_armed {
+                            menu::apply_control_edit(s, menu::ControlRow::ResetDefaults, 1);
+                        } else {
+                            s.menu.note = Some(t("look.keys.reset_again").to_owned());
+                        }
+                    }
+                }
+                Some(menu::ControlRow::Enabled) if mouse::controls_mode() == mouse::ControlsMode::Pad => {
+                    s.menu.note = Some(t("look.keys.fixed").to_owned());
+                }
+                Some(row) => {
+                    let n = menu::control_choice_count(row).max(1);
+                    let now = menu::control_current_edit_idx(row);
+                    let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                    if to != now {
+                        menu::apply_control_edit(s, row, to);
+                    }
+                }
+                None => {}
+            },
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -668,6 +732,35 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Key(i) => {
+                    let row = menu::control_rows().get(i).copied().unwrap_or(menu::ControlRow::ResetDefaults);
+                    let (label, value, _, _) = menu::control_row_info(row);
+                    match row {
+                        menu::ControlRow::Bind(control) => {
+                            let value = if menu::rebinding(s) == Some(control) { t("look.keys.listening").to_owned() } else { value };
+                            Line::Row { label: label.to_owned(), values: vec![value.clone()], value, control: Control::Choice, dim: false, pending: false }
+                        }
+                        menu::ControlRow::Enabled => Line::Row {
+                            label: label.to_owned(),
+                            value,
+                            values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                            control: Control::Switch(mouse::live_enabled()),
+                            dim: mouse::controls_mode() == mouse::ControlsMode::Pad,
+                            pending: false,
+                        },
+                        menu::ControlRow::ResetDefaults => {
+                            Line::Row { label: label.to_owned(), values: vec![value.clone()], value, control: Control::Choice, dim: false, pending: false }
+                        }
+                        _ => Line::Row {
+                            label: label.to_owned(),
+                            value,
+                            values: (0..menu::control_choice_count(row)).map(|j| menu::control_edit_choice_text(row, j)).collect(),
+                            control: Control::Choice,
+                            dim: false,
+                            pending: false,
+                        },
+                    }
+                }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
@@ -734,6 +827,29 @@ fn view(s: &State) -> View {
             ],
             Vec::new(),
         ),
+        Some(&Item::Key(i)) => {
+            let row = menu::control_rows().get(i).copied().unwrap_or(menu::ControlRow::ResetDefaults);
+            let (label, _, _, about) = menu::control_row_info(row);
+            let (options, notes) = match row {
+                menu::ControlRow::Bind(control) => {
+                    let note = if menu::rebinding(s) == Some(control) {
+                        t("look.keys.listen_help").to_owned()
+                    } else {
+                        format!("\t{}", larp_core::i18n::format("look.keys.default", &[&mouse::CONTROLS[control].default_text]))
+                    };
+                    (Vec::new(), vec![note])
+                }
+                menu::ControlRow::ResetDefaults => (Vec::new(), Vec::new()),
+                _ => {
+                    let now = menu::control_current_edit_idx(row);
+                    (
+                        (0..menu::control_choice_count(row)).map(|j| (menu::control_edit_choice_text(row, j), j == now)).collect(),
+                        Vec::new(),
+                    )
+                }
+            };
+            (label.to_owned(), about.to_owned(), options, notes)
+        }
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
@@ -1240,28 +1356,6 @@ impl Canvas {
         }
     }
 
-    fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
-        let (w, h) = (self.w, self.h);
-        let px = self.px();
-        let span = (x1 - x0).max(1.0);
-        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
-            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
-            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
-            let c = mix_rgb(left, right, t);
-            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
-                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, c, cx * cy, true);
-            }
-        }
-    }
-
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
-        self.rect(x0, y0, x1, y0 + t, rgb, a, true);
-        self.rect(x0, y1 - t, x1, y1, rgb, a, true);
-        self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
-        self.rect(x1 - t, y0 + t, x1, y1 - t, rgb, a, true);
-    }
-
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
     fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
@@ -1276,23 +1370,8 @@ impl Canvas {
         }
     }
 
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
-        let r = h / 2.0;
-        let (ax, bx, cy) = (x + r, x + w - r, y + r);
-        self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
-            let qx = px.clamp(ax, bx);
-            ((px - qx).powi(2) + (py - cy).powi(2)).sqrt() - r
-        });
-    }
-
     fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
         self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
-    }
-
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
-        self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
-            (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
-        });
     }
 
     fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
@@ -1837,10 +1916,10 @@ mod tests {
         View {
             chinese: false,
             title: "ITZBINAR SETTINGS".into(),
-            tabs: ["Display", "Controls", "HUD", "Memory", "Upscaling", "Frames", "Quality", "Shadows", "Textures", "Water"]
+            tabs: ["Display", "Controls", "Keys", "HUD", "Memory", "Upscaling", "Frames", "Quality", "Shadows", "Textures", "Water"]
                 .map(String::from)
                 .to_vec(),
-            tab: 4,
+            tab: 5,
             lines: vec![
                 Line::Heading("UPSCALER".into()),
                 row("Upscaler", Control::Choice),
@@ -1892,8 +1971,59 @@ mod tests {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
         // The menu, then the reset question over it, beside it (`<path>.reset.ppm`); each over a
         // grey game so the see-through ground shows as it will.
-        for (ask, out) in [(false, std::path::PathBuf::from(&path)), (true, std::path::PathBuf::from(format!("{}.reset.ppm", path.to_string_lossy())))] {
-            let (w, h, px) = paint(&sample(ask), 1920, 1080).unwrap();
+        let keys = {
+            let mut v = sample(false);
+            let key = |label: &str, value: &str| Line::Row {
+                label: label.into(),
+                value: value.into(),
+                values: vec![value.into()],
+                control: Control::Choice,
+                dim: false,
+                pending: false,
+            };
+            v.tab = 2;
+            v.lines = vec![
+                Line::Heading("LAYOUT".into()),
+                Line::Row {
+                    label: "Controls profile".into(),
+                    value: "Classic PC".into(),
+                    values: vec!["Classic PC".into(), "Modern".into(), "Custom".into()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Line::Row {
+                    label: "Mouse & keyboard".into(),
+                    value: "on".into(),
+                    values: vec!["off".into(), "on".into()],
+                    control: Control::Switch(true),
+                    dim: false,
+                    pending: false,
+                },
+                Line::Heading("KEY BINDINGS".into()),
+                key("Move forward / Gas", "W"),
+                key("Move backward / Brake", "S"),
+                key("Move left / Steer left", "A"),
+                key("Move right / Steer right", "D"),
+                key("Jump / Confirm (A)", "Space"),
+                key("Melee (X)", "Press a key…"),
+                key("Crouch / Back (B)", "Ctrl"),
+            ];
+            v.picked = 9;
+            v.help_title = "MELEE (X)".into();
+            v.help_text = "The pad's X: melee on foot.".into();
+            v.options = Vec::new();
+            v.notes = vec!["Press any keyboard key or Mouse 3/4/5 to bind it. Esc cancels; Delete clears the binding.".into()];
+            v.foot_note = None;
+            v
+        };
+        let shots = [
+            (sample(false), std::path::PathBuf::from(&path)),
+            (sample(true), std::path::PathBuf::from(format!("{}.reset.ppm", path.to_string_lossy()))),
+            (keys, std::path::PathBuf::from(format!("{}.keys.ppm", path.to_string_lossy()))),
+        ];
+        for (view, out) in shots {
+            let (w, h, px) = paint(&view, 1920, 1080).unwrap();
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             for p in px {
                 let a = f32::from(p[3]) / 255.0;
