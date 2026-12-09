@@ -599,10 +599,48 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    if done != 0 && overlapped.is_null() && !read.is_null() && crate::textprobe::on() {
+        // SAFETY: the read succeeded synchronously and wrote `*read` bytes
+        // into the title's buffer.
+        let n = unsafe { *read } as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(buffer, n.min(len as usize)) };
+        crate::textprobe::observe(
+            || crate::textprobe::Origin {
+                how: "readfile",
+                file: file_path(file),
+                offset: file_position(file).saturating_sub(n as u64),
+                address: buffer as usize,
+            },
+            bytes,
+        );
+    }
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
     done
+}
+
+/// A file handle's path, for the text probe ("" when the host cannot say).
+fn file_path(file: *mut c_void) -> String {
+    let mut buf = [0u16; 520];
+    let n = host!("kernel32.dll", "GetFinalPathNameByHandleW": extern "system" fn(*mut c_void, *mut u16, u32, u32) -> u32)(
+        file,
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+        0,
+    ) as usize;
+    if n == 0 || n >= buf.len() {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// A file handle's position, for the text probe (0 when the host cannot say).
+fn file_position(file: *mut c_void) -> u64 {
+    let mut at = 0i64;
+    // FILE_CURRENT (1), moving by nothing.
+    let ok = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(*mut c_void, i64, *mut i64, u32) -> i32)(file, 0, &mut at, 1);
+    if ok == 0 { 0 } else { at as u64 }
 }
 
 /// The host CRT reads large requests straight into the caller's buffer

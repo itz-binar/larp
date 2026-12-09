@@ -33,6 +33,9 @@ jobs:
       - name: Pipeline tests (make.rs, eviction included)
         run: cargo test -p larp-gpu --lib pipeline::make
 
+      - name: Text probe tests (finds the game's text, read-only)
+        run: cargo test -p larp-hle --lib textprobe
+
       - name: Menu pictures (F10), as PNG in the log for a look without a download
         shell: bash
         env:

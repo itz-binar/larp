@@ -158,7 +158,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let path = crate::textprobe::on().then_some(name);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, path });
     put(out, file)
 }
 
@@ -287,6 +288,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path, kept only for the text probe ([`crate::textprobe`]).
+    path: Option<String>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1127,6 +1130,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
                 else { read_into(request, out)?; }
+                probe_text(request, "dstorage-plain", out);
                 Ok(size)
             })
         })
@@ -1161,6 +1165,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if bc == 0 {
+                probe_text(request, "dstorage-zlib", &out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1177,6 +1184,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Hands a request's bytes to the text probe (nothing when it is off).
+fn probe_text(request: &Request, how: &'static str, bytes: &[u8]) {
+    if !crate::textprobe::on() {
+        return;
+    }
+    crate::textprobe::observe(
+        || {
+            let file = if request.options & MEMORY_SOURCE != 0 {
+                "memory".to_owned()
+            } else {
+                // SAFETY: a file object we created; the title keeps it open
+                // until the request completes.
+                unsafe { &*request.source.cast::<Instance<File>>() }.state.path.clone().unwrap_or_default()
+            };
+            crate::textprobe::Origin { how, file, offset: request.offset, address: request.destination as usize }
+        },
+        bytes,
+    );
 }
 
 /// The store's name for a request's file (none for a memory source).
