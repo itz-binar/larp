@@ -321,7 +321,8 @@ mod sampler {
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        // Painted in ITZBINAR's look on a thread of its own (`painted::medium`).
+        super::super::painted::medium(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -336,6 +337,11 @@ mod sampler {
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+    }
+
+    /// A section's name over its rows.
+    fn section(name: &str) -> Row {
+        Row { band: Band::Title, spans: vec![span(0, name, Tone::Heading)] }
     }
 
     /// A row of a label at the left and its value at the right.
@@ -506,6 +512,7 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
+            rows.push(section("Frames"));
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
@@ -539,6 +546,7 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
+            rows.push(section("Memory"));
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
@@ -557,6 +565,7 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            rows.push(section("Shaders"));
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);

@@ -33,7 +33,7 @@ impl Face {
     /// The name Windows knows it by, and gives back.
     fn name(self) -> &'static str {
         match self {
-            Face::Plain => "Verdana",
+            Face::Plain => "Segoe UI",
             Face::Names => "Bahnschrift SemiBold Condensed",
         }
     }
@@ -69,6 +69,49 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// A rounded box's signed distance at `(px, py)` (negative inside).
+    fn rounded_d((x0, y0, x1, y1): (f32, f32, f32, f32), r: f32, px: f32, py: f32) -> f32 {
+        let (cx, cy, hx, hy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+        let r = r.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - hx + r;
+        let qy = (py - cy).abs() - hy + r;
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+    }
+
+    /// A rounded box `b` (pixels) of radius `r`, each pixel's colour `colour(fx, fy)` (0 to 1
+    /// across the box) at `alpha`; `ring`: only its edge, that thick.
+    pub fn rounded(&mut self, b: (f32, f32, f32, f32), r: f32, alpha: f32, ring: Option<f32>, colour: impl Fn(f32, f32) -> [u8; 3]) {
+        let (x0, y0, x1, y1) = b;
+        let (sw, sh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+        for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(self.h as i32) {
+            for x in (x0.floor() as i32 - 1).max(0)..(x1.ceil() as i32 + 1).min(self.w as i32) {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut d = Self::rounded_d(b, r, fx, fy);
+                if let Some(t) = ring {
+                    d = d.max(-(d + t));
+                }
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let c = colour(((fx - x0) / sw).clamp(0.0, 1.0), ((fy - y0) / sh).clamp(0.0, 1.0));
+                    self.put(x, y, c, alpha * cover);
+                }
+            }
+        }
+    }
+
+    /// How wide `text` is drawn at `size` and `weight` (as [`Canvas::text`] would).
+    pub fn width(&mut self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k { size * FIGURES } else { size };
+        let face = self.face;
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(if weight >= 600 { Face::Names } else { face });
+            g.cached(size, weight, text)
+        })
+        .map_or(0.0, |found| found.0 as f32)
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),

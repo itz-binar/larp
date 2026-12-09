@@ -4,6 +4,7 @@
 //! VIctory and Darner (`painted/*`).
 
 mod canvas;
+mod medium;
 mod paint;
 mod small;
 
@@ -82,6 +83,41 @@ pub(super) fn frame(presents: u64) {
     let _ = r.to_paint.send(snapshot);
 }
 
+/// The medium panel's painter thread, given the newest rows (`perf`'s sampler, four times a second).
+static MEDIUM: Mutex<Option<Sender<super::Panel>>> = Mutex::new(None);
+
+/// The medium panel's rows as they stand: painted on the medium painter's thread and shown in the
+/// corner while the panel is medium.
+pub(super) fn medium(panel: super::Panel) {
+    let mut held = MEDIUM.lock().unwrap_or_else(|e| e.into_inner());
+    let to = held.get_or_insert_with(|| {
+        let (to, from) = std::sync::mpsc::channel::<super::Panel>();
+        let _ = std::thread::Builder::new().name("larp-perf-medium".into()).spawn(move || medium_loop(from));
+        to
+    });
+    if to.send(panel).is_err() {
+        *held = None;
+    }
+}
+
+fn medium_loop(from: Receiver<super::Panel>) {
+    while let Ok(mut p) = from.recv() {
+        // Only the newest.
+        while let Ok(newer) = from.try_recv() {
+            p = newer;
+        }
+        let (_, height) = output();
+        let canvas = medium::paint(&p, height);
+        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        // Under the record's lock, which a change of size takes: a picture made as the panel is
+        // hidden or made small is not shown after.
+        let _held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if super::perf::size() == super::perf::Size::Medium {
+            super::show_painted_in_corner(shows(strip));
+        }
+    }
+}
+
 /// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
 pub(super) fn sized(size: super::perf::Size) {
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
@@ -154,42 +190,14 @@ fn paint_loop(from: Receiver<Snapshot>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        // (The card, its colour and how solid it is are the panel's own: `small::paint`.)
+        let canvas = small::paint(&s, s.height);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
             super::show_painted_in_corner(shows(strip));
-        }
-    }
-}
-
-/// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
-/// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
-    // bottom right).
-    let colour = super::panels::background();
-    let rows = px.len() / (w as usize * 4).max(1);
-    for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
-        let s = strength(y).clamp(0.0, 1.0);
-        if s <= 0.0 {
-            continue;
-        }
-        let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
-            let a = f32::from(p[3]) / 255.0;
-            let under = s * (1.0 - a);
-            for i in 0..3 {
-                let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
-            }
-            p[3] = ((a + under) * 255.0).round() as u8;
         }
     }
 }
@@ -272,10 +280,7 @@ mod tests {
                 counted: true,
                 height: h,
             };
-            let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
+            let canvas = small::paint(&s, h);
             let shown = straight(&canvas.px);
             let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
             let (x0, y0) =
@@ -298,6 +303,63 @@ mod tests {
                 out,
             )
             .expect("written");
+        }
+        // The medium panel at 1080p, from rows as its sampler makes them.
+        let canvas = medium::paint(&sample_medium(), 1080);
+        let shown = straight(&canvas.px);
+        let (w, h) = (canvas.w + 40, canvas.h + 40);
+        let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
+        for y in 0..canvas.h {
+            for x in 0..canvas.w {
+                let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
+                let d = &mut px[((y + 20) * w + x + 20) as usize];
+                let mix = |o: u8, c: u8| ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255) as u8;
+                *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+            }
+        }
+        let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+        out.extend(px.iter().flatten());
+        std::fs::write(std::path::Path::new(&dir).join("medium.ppm"), out).expect("written");
+    }
+
+    fn sample_medium() -> super::super::Panel {
+        use super::super::{Band, Panel, Row, Span, Tone};
+        let sp = |column: u16, text: &str, tone: Tone| Span { column, text: text.into(), tone };
+        let line = |l: &str, v: &str, t: Tone| Row { band: Band::Plain, spans: vec![sp(0, l, Tone::Dim), sp(30, v, t)] };
+        let title = |n: &str| Row { band: Band::Title, spans: vec![sp(0, n, Tone::Heading)] };
+        let bars = (0..90u32)
+            .map(|i| {
+                let v = 120 + ((i * 37) % 60) as u8;
+                if i % 23 == 7 { (250u8, Tone::Fixed) } else { (v, Tone::Value) }
+            })
+            .collect();
+        let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row { band: Band::Meter { parts, mark, thick }, spans: Vec::new() };
+        Panel {
+            columns: 34,
+            rows: vec![
+                Row { band: Band::Head, spans: vec![sp(0, "32", Tone::Heading), sp(5, "(63)", Tone::Rgb([132, 204, 148])), sp(10, "fps", Tone::Dim), sp(26, "31.7 ms", Tone::Value)] },
+                Row { band: Band::Bars(bars), spans: Vec::new() },
+                title("Frames"),
+                line("1% low", " 12 fps   84.8 ms", Tone::Value),
+                line("0.1% low", " 10 fps    101 ms", Tone::Value),
+                line("longest", "  9 fps    115 ms", Tone::Dim),
+                line("GPU", "95%  0 MB/frame", Tone::Value),
+                title("Memory"),
+                line("Commit", "23.3 GB", Tone::Value),
+                line("VRAM", "9.9 / 11.2 / 15.6 GB", Tone::Value),
+                meter(vec![(16000, [255, 146, 72]), (14000, [84, 92, 110]), (9000, [86, 156, 255]), (8000, [96, 206, 124])], Some(60000), 4),
+                Row { band: Band::Plain, spans: vec![sp(0, "texture objects", Tone::Rgb([255, 146, 72])), sp(30, "2.5 GB", Tone::Text)] },
+                meter(vec![(16000, [255, 146, 72])], None, 2),
+                Row { band: Band::Plain, spans: vec![sp(0, "streamed textures", Tone::Rgb([86, 156, 255])), sp(30, "1.4 GB", Tone::Text)] },
+                meter(vec![(9000, [86, 156, 255])], None, 2),
+                title("Shaders"),
+                line("pipelines", "6709", Tone::Value),
+                line("in card", "1833 / 9600", Tone::Value),
+                line("given back", "0", Tone::Now),
+                line("smart LRU", "0 back", Tone::Value),
+                Row { band: Band::Rule, spans: Vec::new() },
+                Row { band: Band::Plain, spans: vec![sp(0, "ITZBINAR EDITION", Tone::Rgb([170, 120, 255]))] },
+            ],
         }
     }
 }

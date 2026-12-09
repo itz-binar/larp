@@ -42,6 +42,14 @@ jobs:
           python -m pip install --quiet pillow
           python .github/scripts/png_to_log.py "$LARP_MENU_SHOT" MENU "$LARP_MENU_SHOT.reset.ppm" RESET
 
+      - name: Panel pictures (F9), as PNG in the log
+        shell: bash
+        env:
+          LARP_PANEL_PICTURES: ${{ github.workspace }}
+        run: |
+          cargo test -p larp-gpu --lib overlay::painted::tests::pictures
+          python .github/scripts/png_to_log.py "$LARP_PANEL_PICTURES/small-1920x1080.ppm" SMALL "$LARP_PANEL_PICTURES/medium.ppm" MEDIUM
+
       - name: PR #376 PSO blob scoping test (must still pass)
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
