@@ -252,6 +252,10 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        if keep_drawn && hot_pipeline(&self.key) {
+            // Kept for HOT START: given back after the ones drawn once.
+            self.uses.fetch_max(HOT_SEED, Ordering::Relaxed);
+        }
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -634,7 +638,125 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && ((keep_drawn_pipelines_enabled() && drawn_before(key)) || hot_pipeline(key))
+}
+
+/// ITZBINAR HOT START. `LARP_HOT_PIPELINES=<n>`: of the graphics pipelines
+/// earlier runs drew, the `n` drawn most (`hot-pipelines.txt` beside the
+/// blobs, kept by the evictor, [`record_hot`]) are kept resident when the
+/// menu's hold makes them, as `LARP_KEEP_DRAWN_PIPELINES` keeps them all: the
+/// places the player keeps coming back to are ready before the first draw,
+/// and the rest are made at their first draw, so a 512 MiB shader heap that
+/// all of them would fill is not filled. Off (0) unless set.
+const HOT_FILE: &str = "hot-pipelines.txt";
+/// The most keys the file keeps.
+const HOT_KEPT: usize = 20_000;
+/// A score from earlier runs counts this much beside this run's uses.
+const HOT_DECAY: f32 = 0.7;
+/// The uses a hot pipeline starts a run with, so the evictor gives it back
+/// after the ones drawn once ([`pick_evictions`]).
+const HOT_SEED: u32 = 8;
+
+fn hot_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_HOT_PIPELINES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(HOT_KEPT)
+    })
+}
+
+/// The file's lines, `<key> <score>`, the highest first; anything else skipped.
+fn parse_hot(text: &str) -> Vec<(String, f32)> {
+    let mut v: Vec<(String, f32)> = text
+        .lines()
+        .filter_map(|l| {
+            let (k, s) = l.trim().split_once(' ')?;
+            let s = s.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0)?;
+            (!k.is_empty()).then(|| (k.to_owned(), s))
+        })
+        .collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// Earlier runs' scores, lowered by [`HOT_DECAY`], with this run's uses added;
+/// the highest [`HOT_KEPT`] first.
+fn merge_hot(earlier: &std::collections::HashMap<String, f32>, now: &[(String, u32)]) -> Vec<(String, f32)> {
+    let mut all: std::collections::HashMap<&str, f32> = earlier.iter().map(|(k, s)| (k.as_str(), s * HOT_DECAY)).collect();
+    for (k, uses) in now {
+        *all.entry(k.as_str()).or_insert(0.0) += *uses as f32;
+    }
+    let mut v: Vec<(String, f32)> = all.into_iter().filter(|(_, s)| *s >= 0.05).map(|(k, s)| (k.to_owned(), s)).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(HOT_KEPT);
+    v
+}
+
+/// The scores as the run found them (read once).
+fn hot_earlier() -> &'static std::collections::HashMap<String, f32> {
+    static EARLIER: OnceLock<std::collections::HashMap<String, f32>> = OnceLock::new();
+    EARLIER.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|d| std::fs::read_to_string(d.join(HOT_FILE)).ok())
+            .map(|t| parse_hot(&t).into_iter().collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `key` is one of the [`hot_count`] drawn most by earlier runs.
+fn hot_pipeline(key: &str) -> bool {
+    static HOT: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HOT.get_or_init(|| {
+        let n = hot_count();
+        if n == 0 {
+            return std::collections::HashSet::new();
+        }
+        let mut best: Vec<(&String, &f32)> = hot_earlier().iter().collect();
+        best.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let hot: std::collections::HashSet<String> = best.into_iter().take(n).map(|(k, _)| k.clone()).collect();
+        tracing::info!(
+            asked = n,
+            known = hot_earlier().len(),
+            kept = hot.len(),
+            "pipelines: ITZBINAR HOT START: the graphics pipelines earlier runs drew most are kept resident from the menu's hold"
+        );
+        hot
+    })
+    .contains(key)
+}
+
+/// Writes this run's uses, merged with earlier runs', to [`HOT_FILE`] (the
+/// evictor, once a minute).
+fn record_hot() {
+    let Some(dir) = super::blobs::dir() else { return };
+    let now: Vec<(String, u32)> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared
+            .as_ref()
+            .map(|m| {
+                m.values()
+                    .filter(|p| !p.computes() && p.base.is_none())
+                    .filter_map(|p| {
+                        let u = p.uses.load(Ordering::Relaxed);
+                        // The seed a hot pipeline starts with is not a use.
+                        let u = if hot_pipeline(&p.key) { u.saturating_sub(HOT_SEED) } else { u };
+                        (u > 0).then(|| (p.key.clone(), u))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if now.is_empty() {
+        return;
+    }
+    let merged = merge_hot(hot_earlier(), &now);
+    let mut text = String::with_capacity(merged.len() * 44);
+    for (k, s) in &merged {
+        text.push_str(&format!("{k} {s:.2}\n"));
+    }
+    let tmp = dir.join(format!("{HOT_FILE}.tmp"));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, dir.join(HOT_FILE)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1663,6 +1785,7 @@ fn start_evictor() {
                 // Device Lost and sets the next run's ceiling under it.
                 if passes % 30 == 0 {
                     tracing::info!(resident, limit, ceiling, "pipelines: in card (ITZBINAR)");
+                    record_hot();
                 }
             }
         });
@@ -3068,6 +3191,20 @@ mod tests {
         let before = s;
         s.step(Seen { regrets: 3, card_use: None });
         assert_eq!(s.limit, before.limit);
+    }
+
+    #[test]
+    fn hot_start_reads_merges_and_keeps_the_most_drawn() {
+        let parsed = super::parse_hot("aa 3.5\nbb 10\nbad line\ncc -1\ndd nan\n\nee 0.5\n");
+        assert_eq!(parsed, vec![("bb".into(), 10.0), ("aa".into(), 3.5), ("ee".into(), 0.5)]);
+        let earlier: std::collections::HashMap<String, f32> = parsed.into_iter().collect();
+        let merged = super::merge_hot(&earlier, &[("aa".into(), 20), ("zz".into(), 4)]);
+        // aa: 3.5 * 0.7 + 20; bb: 10 * 0.7; zz: 4; ee: 0.35.
+        assert_eq!(merged.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["aa", "bb", "zz", "ee"]);
+        assert!((merged[0].1 - 22.45).abs() < 1e-3 && (merged[1].1 - 7.0).abs() < 1e-3);
+        // Faded out below 0.05 after enough runs without a draw.
+        let faded: std::collections::HashMap<String, f32> = [("old".to_owned(), 0.06)].into_iter().collect();
+        assert!(super::merge_hot(&faded, &[]).is_empty());
     }
 
     #[test]
