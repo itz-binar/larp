@@ -207,9 +207,13 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// The new look could not be painted (GDI): the classic panel is shown and read instead.
+static CLASSIC_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the classic panel is shown: only when ITZBINAR's look cannot be painted (the menu
+/// file's old `style` is no longer read: there is one look).
+pub(super) fn classic(_s: &State) -> bool {
+    CLASSIC_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -264,10 +268,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
@@ -1236,8 +1239,11 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
+    if !classic(s) {
+        if super::look::show(s) {
+            return;
+        }
+        CLASSIC_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     show_classic(s);
 }

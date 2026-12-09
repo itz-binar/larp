@@ -1,10 +1,12 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
-//! picture in a plum gradient, the tabs along the top, the rows of the tab
-//! on the left and what the row picked does on the right. The rows, their
+//! The settings menu, ITZBINAR's look (the only one: the classic panel is
+//! shown only when this cannot be painted): a sidebar with the brand,
+//! Kurdistan's flag and the tabs one under another, the tab's rows as
+//! rounded cards in the middle (the one picked lit cyan to violet), and
+//! what the row picked does in a card on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
 //! file says which tab and section a row is in and how it all looks.
 //!
-//! Painted on the processor with GDI (Bahnschrift and Verdana) into a
+//! Painted on the processor with GDI (Bahnschrift and Segoe UI) into a
 //! picture the size of the output only when something changes, and blended
 //! over the game by each pixel's alpha (`larp_gpu::overlay`): the
 //! background 20% see-through, the text and the controls solid. The layout
@@ -81,7 +83,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -979,20 +981,28 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+// ITZBINAR's look, the launcher's colours: a deep navy ground darkening to the bottom left, a cyan
+// to violet accent, light text, amber for what waits.
+const BG_TL: Rgb = (0x10, 0x1C, 0x38);
+const BG_TR: Rgb = (0x1D, 0x14, 0x44);
+const BG_BL: Rgb = (0x05, 0x08, 0x14);
+const BG_BR: Rgb = (0x0B, 0x08, 0x1E);
+const SIDEBAR: Rgb = (0x06, 0x09, 0x15);
+const CYAN: Rgb = (0x22, 0xD3, 0xEE);
+const VIOLET: Rgb = (0x8B, 0x5C, 0xF6);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const TEXT: Rgb = (0xE8, 0xEC, 0xF8);
+const DIM: Rgb = (0x8A, 0x94, 0xB3);
+const INK: Rgb = (0x08, 0x0C, 0x1A);
+const AMBER: Rgb = (0xFB, 0xBF, 0x24);
+// Kurdistan's flag, in the corner of the brand.
+const FLAG_RED: Rgb = (0xED, 0x20, 0x24);
+const FLAG_GREEN: Rgb = (0x27, 0x8E, 0x43);
+const FLAG_SUN: Rgb = (0xFE, 0xBD, 0x11);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+const TITLE_FACE: &str = "Bahnschrift SemiBold";
+const HEAD_FACE: &str = "Bahnschrift SemiBold";
+const BODY_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1150,7 +1160,7 @@ impl Canvas {
     fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
+        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.76 } else { 0.62 };
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1304,6 +1314,46 @@ impl Canvas {
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
+    /// A rounded box's signed distance at `(px, py)`: negative inside.
+    fn rounded_d((x0, y0, x1, y1): (f32, f32, f32, f32), r: f32, px: f32, py: f32) -> f32 {
+        let (cx, cy, hx, hy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+        let r = r.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - hx + r;
+        let qy = (py - cy).abs() - hy + r;
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+    }
+
+    /// A rounded box filled with `rgb` at `a`.
+    fn rounded(&mut self, b: (f32, f32, f32, f32), r: f32, rgb: Rgb, a: f32, solid: bool) {
+        self.shape(b, rgb, a, solid, |px, py| Self::rounded_d(b, r, px, py));
+    }
+
+    /// A rounded box's edge, `t` thick, inside its box.
+    fn rounded_edge(&mut self, b: (f32, f32, f32, f32), r: f32, t: f32, rgb: Rgb, a: f32) {
+        self.shape(b, rgb, a, true, |px, py| {
+            let d = Self::rounded_d(b, r, px, py);
+            d.max(-(d + t))
+        });
+    }
+
+    /// A rounded box filled from `left` at its left to `right` at its right.
+    fn rounded_gradient(&mut self, b: (f32, f32, f32, f32), r: f32, left: Rgb, right: Rgb, a: f32) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1) = b;
+        let span = (x1 - x0).max(1.0);
+        let px = self.px();
+        for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
+            for x in (x0.floor() as i32 - 1).max(0)..(x1.ceil() as i32 + 1).min(w) {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cover = (0.5 - Self::rounded_d(b, r, fx, fy)).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let c = mix_rgb(left, right, ((fx - x0) / span).clamp(0.0, 1.0));
+                    Self::put(px, w, h, x, y, c, a * cover, true);
+                }
+            }
+        }
+    }
+
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
@@ -1358,7 +1408,7 @@ impl Geo {
     }
 }
 
-/// A row's control at the right of the list, its middle at `mid`.
+/// A row's control at the right of the list, ending at `right`, its middle at `mid`.
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
     c: &mut Canvas,
@@ -1367,73 +1417,98 @@ fn draw_control(
     value: &str,
     values: &[String],
     mid: f32,
-    arrow_right: f32,
+    right: f32,
     picked: bool,
     dim: bool,
     font: Font,
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
-    let chevron_h = geo.s(17.0);
+    let ink = if picked { INK } else if dim { DIM } else { TEXT };
     match control {
         Control::Switch(on) => {
-            // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
-            c.capsule(x, mid - ht / 2.0, wd, ht, track);
-            let r = ht / 2.0 - geo.s(3.0);
-            let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
-            c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            // The word, then the switch: a capsule, lit cyan to violet when on, its knob at that end.
+            let (wd, ht) = (geo.s(64.0), geo.s(30.0));
+            let b = (right - wd, mid - ht / 2.0, right, mid + ht / 2.0);
+            match (on, picked) {
+                (true, false) => c.rounded_gradient(b, ht / 2.0, CYAN, VIOLET, 1.0),
+                (true, true) => c.rounded(b, ht / 2.0, INK, 1.0, true),
+                (false, false) => c.rounded(b, ht / 2.0, WHITE, 0.14, true),
+                (false, true) => c.rounded(b, ht / 2.0, INK, 0.28, true),
+            }
+            let r = ht / 2.0 - geo.s(4.0);
+            let cx = if on { right - ht / 2.0 } else { right - wd + ht / 2.0 };
+            c.disc(cx, mid, r, if on || picked { WHITE } else { DIM });
+            c.text_right(right - wd - geo.s(16.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
-            let left = geo.x(arrow_right - 36.0);
-            let right = geo.x(arrow_right);
+            // The value in a pill with an arrow at each end when there are others, and before it
+            // its place in the list, "2 / 4".
+            let many = values.len() > 1;
+            let arrows = if many { geo.s(34.0) } else { geo.s(18.0) };
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
-            if let (Some(i), true) = (at, values.len() > 1) {
-                let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
-            }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
+            let count = match (at, many) {
+                (Some(i), true) => format!("{} / {}", i + 1, values.len()),
+                _ => String::new(),
+            };
+            let small = (BODY_FACE, (font.1 as f32 * 0.8) as u32, 400);
+            let count_w = if count.is_empty() { 0.0 } else { c.width(&count, small) + geo.s(18.0) };
+            let room = (right - label_end - geo.s(36.0) - count_w - 2.0 * arrows).max(geo.s(120.0));
             let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
-            if values.len() > 1 {
-                c.chevron(left, mid, chevron_h, false, ink);
-                c.chevron(right, mid, chevron_h, true, ink);
+            let vw = c.width(&shown, font);
+            let (pw, ph) = (vw + 2.0 * arrows, geo.s(38.0));
+            let b = (right - pw, mid - ph / 2.0, right, mid + ph / 2.0);
+            if picked {
+                c.rounded(b, ph / 2.0, INK, 0.2, true);
+            } else {
+                c.rounded(b, ph / 2.0, WHITE, 0.07, true);
+            }
+            c.text(right - pw + arrows, mid, &shown, font, ink);
+            if many {
+                let ch = geo.s(14.0);
+                let arrow_ink = if picked { INK } else { CYAN };
+                c.chevron(right - pw + arrows / 2.0 + geo.s(2.0), mid, ch, false, arrow_ink);
+                c.chevron(right - arrows / 2.0 - geo.s(2.0), mid, ch, true, arrow_ink);
+            }
+            if !count.is_empty() {
+                c.text_right(right - pw - geo.s(14.0), mid, &count, small, if picked { INK } else { DIM });
             }
         }
     }
 }
 
-/// A button's word and its key at the foot, ending at `right`. Where it begins.
+/// A button's key and its word at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
 fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
     let r = geo.s(17.0) * geo.text;
-    let gap = geo.s(14.0) * geo.text;
-    let key_font = (HEAD_FACE, geo.px(19.0), 400);
-    let boxed = |c: &mut Canvas, k: &str| {
+    let gap = geo.s(12.0) * geo.text;
+    let key_font = (HEAD_FACE, geo.px(18.0), 600);
+    let font = (HEAD_FACE, px, 400);
+    let ww = c.width(word, font);
+    // The word at the right, its key before it: a key cap, or the pad's round button.
+    c.text(right - ww, mid, word, font, TEXT);
+    let kr = right - ww - gap;
+    let cap = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
-        let key_w = kw + geo.s(22.0);
-        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
-        c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
+        let key_w = (kw + geo.s(22.0)).max(2.0 * r);
+        let b = (kr - key_w, mid - r, kr, mid + r);
+        c.rounded(b, geo.s(8.0), WHITE, 0.08, true);
+        c.rounded_edge(b, geo.s(8.0), geo.s(1.6).max(1.0), CYAN, 0.7);
+        c.text(kr - key_w + (key_w - kw) / 2.0, mid, k, key_font, WHITE);
         key_w
     };
     let key_w = if key == 'T' {
-        boxed(c, if pad { "LB / RB" } else { "Q / E" })
+        cap(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
-        let cx = right - r;
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
+        let cx = kr - r;
+        c.disc(cx, mid, r, WHITE);
         let k = key.to_string();
-        let kf = (HEAD_FACE, geo.px(22.0), 400);
+        let kf = (HEAD_FACE, geo.px(20.0), 600);
         let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        c.text(cx - kw / 2.0, mid, &k, kf, INK);
         2.0 * r
     } else {
-        boxed(
+        cap(
             c,
             match key {
                 'A' => "ENTER",
@@ -1443,14 +1518,13 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
             },
         )
     };
-    let font = (HEAD_FACE, px, 400);
-    let ww = c.width(word, font);
-    let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
-    x
+    kr - key_w
 }
 
-/// The picture of `v` for an output `w` x `h`.
+/// The picture of `v` for an output `w` x `h`: ITZBINAR's menu. A sidebar at the left with the
+/// brand, Kurdistan's flag and the tabs one under another; the tab's rows in the middle under
+/// its name, each a rounded card (the one picked lit cyan to violet); what the row does in a
+/// card at the right; the keys along the foot.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
@@ -1458,14 +1532,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // The ground: navy, lighter and bluer at the top left, violet at the top right, see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(BG_TL, BG_BL, t), mix_rgb(BG_TR, BG_BR, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1474,110 +1548,76 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
-    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
-    let label_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
+    let head_font = (HEAD_FACE, geo.px(46.0), 600);
+    let section_font = (HEAD_FACE, geo.px(19.0), 600);
+    let tab_font = (HEAD_FACE, geo.px(24.0), 400);
+    let tab_on = (HEAD_FACE, geo.px(24.0), 600);
+    let label_font = (BODY_FACE, geo.px(23.0), 400);
+    let label_on = (BODY_FACE, geo.px(23.0), 600);
+    let help_title_font = (HEAD_FACE, geo.px(32.0), 600);
+    let help_font = (BODY_FACE, geo.px(22.0), 400);
+    let help_strong = (BODY_FACE, geo.px(22.0), 600);
 
-    // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
-    // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
-    // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
-    let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
-    let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
-    let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
-    let mut starts = Vec::with_capacity(widths.len());
-    let mut x = 0.0;
-    for wd in &widths {
-        starts.push(x);
-        x += wd + gap;
-    }
-    let row_len = x - gap;
-    let room = room1 - room0;
-    let shown_end = starts[v.tab] + widths[v.tab] + if v.tab + 1 < widths.len() { fade } else { 0.0 };
-    let shift = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
-    // The strip's ground before the tabs: what hidden parts and the fade go back to.
-    let (sx0, sx1) = (0u32, ((room1 + slant * 2.0 + geo.s(400.0)) as u32).min(w));
-    let (sy0, sy1) = ((ty0.floor() as u32).saturating_sub(1), (ty1.ceil() as u32 + 1).min(h));
-    let ground: Vec<[u8; 4]> = {
-        let bits = c.px();
-        (sy0..sy1)
-            .flat_map(|y| (sx0..sx1).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let i = ((y * w + x) * 4) as usize;
-                [bits[i], bits[i + 1], bits[i + 2], bits[i + 3]]
-            })
-            .collect()
-    };
-    for (i, name) in v.tabs.iter().enumerate() {
-        let x0 = room0 + starts[i] - shift;
-        let x1 = x0 + widths[i];
-        if x1 <= room0 - slant || x0 >= room1 + slant {
-            continue;
-        }
-        let active = i == v.tab;
-        let (hh, s) = (ty1 - ty0, slant);
-        // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
-            let off = s * ((py - ty0) / hh - 0.5);
-            (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
-        });
-        let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
-    }
-    // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
-    let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
+    // The sidebar, a little darker and more solid than the ground, to the picture's left edge.
+    let side = geo.x(330.0);
+    c.rect(0.0, 0.0, side, h as f32, SIDEBAR, 0.75, true);
+    c.rect(side - line_t, 0.0, side, h as f32, WHITE, 0.07, true);
+    // The brand: ITZ in cyan, BINAR in white; what the menu is under it; the flag beside.
+    let brand = (TITLE_FACE, geo.px(46.0), 700);
+    let (bx, by) = (geo.x(40.0), geo.y(70.0));
+    c.text(bx, by, "ITZ", brand, CYAN);
+    let iw = c.width("ITZ", brand);
+    c.text(bx + iw, by, "BINAR", brand, WHITE);
+    let subtitle = if v.chinese { v.title.clone() } else { v.title.split_whitespace().last().unwrap_or("").to_owned() };
+    c.text(bx + geo.s(2.0), geo.y(112.0), &subtitle, (HEAD_FACE, geo.px(18.0), 600), DIM);
     {
-        let out = c.px();
-        for y in sy0..sy1 {
-            for x in sx0..sx1 {
-                let fx = x as f32 + 0.5;
-                let back = if fx < room0 || fx > room1 {
-                    1.0
-                } else if hidden_r && fx > room1 - fade {
-                    (fx - (room1 - fade)) / fade
-                } else if hidden_l && fx < room0 + fade {
-                    ((room0 + fade) - fx) / fade
-                } else {
-                    0.0
-                };
-                if back > 0.0 {
-                    let g = ground[((y - sy0) * (sx1 - sx0) + (x - sx0)) as usize];
-                    let (i, k) = (((y * w + x) * 4) as usize, back.min(1.0));
-                    for b in 0..3 {
-                        out[i + b] = (f32::from(out[i + b]) * (1.0 - k) + f32::from(g[b]) * k).round() as u8;
-                    }
-                    // GDI's letters leave the alpha at 0: the ground's is kept.
-                    out[i + 3] = g[3].max(out[i + 3]);
-                }
-            }
+        let (fx, fy, fw, fh) = (geo.x(250.0), geo.y(103.0), geo.s(42.0), geo.s(8.0));
+        c.rect(fx, fy, fx + fw, fy + fh, FLAG_RED, 1.0, true);
+        c.rect(fx, fy + fh, fx + fw, fy + 2.0 * fh, WHITE, 1.0, true);
+        c.rect(fx, fy + 2.0 * fh, fx + fw, fy + 3.0 * fh, FLAG_GREEN, 1.0, true);
+        c.disc(fx + fw / 2.0, fy + 1.5 * fh, fh * 0.42, FLAG_SUN);
+    }
+    // The tabs, one under another; the one shown a cyan to violet card with dark letters.
+    let (tab_top, tab_bottom) = (170.0f32, 930.0f32);
+    let n = v.tabs.len().max(1) as f32;
+    let step = ((tab_bottom - tab_top) / n).min(58.0);
+    for (i, name) in v.tabs.iter().enumerate() {
+        let y0 = tab_top + i as f32 * step;
+        let mid = geo.y(y0 + step / 2.0);
+        let name = c.fitted(name, tab_on, geo.s(240.0));
+        if i == v.tab {
+            let b = (geo.x(22.0), geo.y(y0 + 5.0), geo.x(306.0), geo.y(y0 + step - 5.0));
+            c.rounded_gradient(b, geo.s(12.0), CYAN, VIOLET, 1.0);
+            c.text(geo.x(46.0), mid, &name, tab_on, INK);
+        } else {
+            c.text(geo.x(46.0), mid, &name, tab_font, DIM);
         }
     }
-    let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
-        let kf = (HEAD_FACE, geo.px(19.0), 700);
-        let kw = c.width(kname, kf);
-        let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
-    }
+    c.text(geo.x(40.0), geo.y(1040.0), "made by itzbinar", (BODY_FACE, geo.px(16.0), 400), DIM);
 
-    // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
+    // The tab's name over the list, where the row picked is in it at the right, a line under.
+    let (lx0, lx1): (f32, f32) = (380.0, 1180.0);
+    if let Some(name) = v.tabs.get(v.tab) {
+        c.text(geo.x(lx0), geo.y(80.0), name, head_font, WHITE);
+    }
+    c.rounded_gradient((geo.x(lx0), geo.y(116.0), geo.x(lx0 + 160.0), geo.y(116.0) + geo.s(3.0).max(1.0)), geo.s(1.5), CYAN, VIOLET, 1.0);
+    c.rect(geo.x(lx0 + 160.0), geo.y(116.0), geo.x(lx1), geo.y(116.0) + line_t, WHITE, 0.08, true);
+
+    // The list: rows 64 high, a section's name 52 high with 16 before it; it scrolls.
+    let (top, bottom): (f32, f32) = (146.0, 948.0);
     let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
     let mut y = top;
     for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
-        }
-        ys.push((y, y + 68.0));
-        y += 68.0;
+        let tall = if matches!(l, Line::Heading(_)) {
+            if i > 0 {
+                y += 16.0;
+            }
+            52.0
+        } else {
+            64.0
+        };
+        ys.push((y, y + tall));
+        y += tall;
     }
     let content_end = y;
     let mut scroll: f32 = 0.0;
@@ -1592,8 +1632,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
@@ -1607,86 +1645,106 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         if y0 < top - 0.5 || y1 > bottom + 0.5 {
             continue;
         }
-        // A heading is not left at the foot without its first row.
+        // A section's name is not left at the foot without its first row.
         if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
             continue;
         }
-        let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title) => {
+                let mid = geo.y(y0 + 32.0);
+                c.text(geo.x(lx0 + 4.0), mid, title, section_font, CYAN);
+                let tw = c.width(title, section_font);
+                c.rect(geo.x(lx0 + 4.0) + tw + geo.s(16.0), mid, geo.x(lx1), mid + line_t, WHITE, 0.1, true);
+            }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let mid = geo.y((y0 + y1) / 2.0);
+                let b = (geo.x(lx0), geo.y(y0 + 4.0), geo.x(lx1), geo.y(y1 - 4.0));
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.rounded_gradient(b, geo.s(14.0), CYAN, VIOLET, 1.0);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rounded(b, geo.s(14.0), WHITE, 0.045, true);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 12.0), mid, geo.s(4.0), if picked { INK } else { AMBER });
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                let (lf, ink) = if picked { (label_on, INK) } else { (label_font, if *dim { DIM } else { TEXT }) };
+                let label = c.fitted(label, lf, geo.s(440.0));
+                c.text(geo.x(lx0 + 26.0), mid, &label, lf, ink);
+                let label_end = geo.x(lx0 + 26.0) + c.width(&label, lf);
+                draw_control(&mut c, geo, *control, value, values, mid, geo.x(lx1 - 22.0), picked, *dim, label_font, label_end, yes_no);
             }
         }
     }
-    // Where the row picked is in the list, under it at the left: "17 / 24".
+    // Where the row picked is in the tab, at the right of its name: "17 / 24".
     if counter.0 > 0 {
-        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
+        let cf = (HEAD_FACE, geo.px(22.0), 400);
+        let all = format!(" / {}", counter.1);
         let here = counter.0.to_string();
-        let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0), cy, &here, cf, WHITE);
-        let hw = c.width(&here, cf);
-        c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        let aw = c.width(&all, cf);
+        c.text_right(geo.x(lx1), geo.y(84.0), &all, cf, DIM);
+        c.text_right(geo.x(lx1) - aw, geo.y(84.0), &here, (HEAD_FACE, geo.px(22.0), 600), CYAN);
     }
-    // More above or below: a thin light bar at the list's right, as long as the part shown.
+    // More above or below: a thin bar at the list's right, as long as the part shown.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
+        let (bx0, bx1) = (geo.x(1192.0), geo.x(1197.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
+        c.rounded((bx0, geo.y(top), bx1, geo.y(bottom)), geo.s(2.5), WHITE, 0.06, true);
+        c.rounded((bx0, geo.y(t0), bx1, geo.y(t1)), geo.s(2.5), CYAN, 0.8, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
+    // What the row does, in a card at the right: its title, a short cyan to violet line, the
+    // text, the values to choose from, then the notes in amber.
+    let card = (geo.x(1228.0), geo.y(top), geo.x(1884.0), geo.y(bottom));
+    c.rounded(card, geo.s(22.0), WHITE, 0.045, true);
+    c.rounded_edge(card, geo.s(22.0), line_t, WHITE, 0.08);
+    let (hx0, hx1): (f32, f32) = (1266.0, 1846.0);
+    let mut hy = top + 56.0;
+    for l in c.wrap(&v.help_title, help_title_font, geo.s(hx1 - hx0)).into_iter().take(2) {
+        c.text(geo.x(hx0), geo.y(hy), &l, help_title_font, WHITE);
+        hy += 40.0;
+    }
+    c.rounded_gradient((geo.x(hx0), geo.y(hy - 8.0), geo.x(hx0 + 120.0), geo.y(hy - 8.0) + geo.s(3.0).max(1.0)), geo.s(1.5), CYAN, VIOLET, 1.0);
+    hy += 34.0;
+    let step = 34.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+        if hy > bottom - 30.0 {
+            break;
+        }
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, TEXT);
         hy += step;
     }
     if v.options.len() > 1 {
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, (HEAD_FACE, geo.px(18.0), 600), DIM);
         hy += 40.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
+            if hy > bottom - 30.0 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                let b = (geo.x(hx0 - 10.0), geo.y(hy - 19.0), geo.x(hx1 + 10.0), geo.y(hy + 19.0));
+                c.rounded(b, geo.s(10.0), WHITE, 0.1, true);
+                c.rounded((geo.x(hx0 - 10.0), geo.y(hy - 13.0), geo.x(hx0 - 5.0), geo.y(hy + 13.0)), geo.s(2.5), CYAN, 1.0, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            if *current {
+                c.disc(geo.x(hx0 + 8.0), geo.y(hy), geo.s(5.0), CYAN);
+            }
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { CYAN } else { TEXT });
             hy += 38.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
+            // A line after a tab: plain help under the amber warning, in the text's colour.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, AMBER, (BODY_FACE, geo.px(21.0), 600)), (plain, TEXT, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
+                    if hy > bottom - 30.0 {
                         break;
                     }
                     c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
@@ -1696,42 +1754,45 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
 
-    // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
+    // The foot: a line over it, what the menu says at the left, the keys at the right.
+    c.rect(side, geo.y(972.0), w as f32, geo.y(972.0) + line_t, WHITE, 0.07, true);
+    let foot_mid = geo.y(1024.0);
+    let foot_px = geo.px(24.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
-        right -= geo.s(36.0);
+        right -= geo.s(30.0);
     }
     if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(24.0), 400);
-        let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
+        let f = (BODY_FACE, geo.px(21.0), 600);
+        let room = (right - geo.x(lx0)).max(geo.s(200.0));
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.disc(geo.x(lx0 + 6.0), foot_mid, geo.s(4.0), AMBER);
+        c.text(geo.x(lx0 + 20.0), foot_mid, &note, f, AMBER);
     }
 
-    // Reset the tab? Over all of it.
+    // Reset the tab? A card in the middle over all of it, the rest darkened.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x03, 0x05, 0x0C), 0.86, true);
+        let b = (geo.x(460.0), geo.y(300.0), geo.x(1460.0), geo.y(760.0));
+        c.rounded(b, geo.s(26.0), BG_TL, 1.0, true);
+        c.rounded_edge(b, geo.s(26.0), geo.s(2.0).max(1.0), CYAN, 0.5);
+        let big = (HEAD_FACE, geo.px(52.0), 600);
+        let mut yy = 390.0;
+        for l in c.wrap(&v.words.reset_title, big, geo.s(880.0)) {
+            c.text(geo.x(520.0), geo.y(yy), &l, big, WHITE);
+            yy += 60.0;
         }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
+        c.rounded_gradient((geo.x(520.0), geo.y(yy - 18.0), geo.x(700.0), geo.y(yy - 18.0) + geo.s(3.0).max(1.0)), geo.s(1.5), CYAN, VIOLET, 1.0);
+        let mut ty = yy + 30.0;
+        for l in c.wrap(&v.words.reset_text, help_font, geo.s(880.0)) {
+            c.text(geo.x(520.0), geo.y(ty), &l, help_font, TEXT);
+            ty += 34.0;
         }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let mut right = geo.x(1410.0);
+        right = foot_button(&mut c, geo, right, geo.y(710.0), &v.words.no, 'B', v.pad, foot_px);
+        right -= geo.s(30.0);
+        foot_button(&mut c, geo, right, geo.y(710.0), &v.words.yes, 'A', v.pad, foot_px);
     }
     Some((w, h, c.finish()))
 }
@@ -1775,17 +1836,28 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "LARP SETTINGS".into(),
-            tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
-            tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
-            picked: 1,
-            help_title: "T".into(),
-            help_text: "some help text that wraps".into(),
-            options: vec![("a".into(), true), ("b".into(), false)],
+            title: "ITZBINAR SETTINGS".into(),
+            tabs: ["Display", "Controls", "HUD", "Memory", "Upscaling", "Frames", "Quality", "Shadows", "Textures", "Water"]
+                .map(String::from)
+                .to_vec(),
+            tab: 4,
+            lines: vec![
+                Line::Heading("UPSCALER".into()),
+                row("Upscaler", Control::Choice),
+                row("Scaling mode", Control::Choice),
+                row("Upscaler mode", Control::Choice),
+                row("Sharpening", Control::Switch(true)),
+                Line::Heading("DETAIL".into()),
+                row("Anti-aliasing (TAA)", Control::Switch(false)),
+                row("Texture detail", Control::Choice),
+            ],
+            picked: 3,
+            help_title: "UPSCALER MODE".into(),
+            help_text: "How large the title renders before the upscaler brings it to the output: quality renders the most pixels, performance the fewest. Takes effect at once.".into(),
+            options: vec![("quality".into(), false), ("balanced".into(), true), ("performance".into(), false)],
             choosing: None,
-            notes: vec!["note\tplain".into()],
-            foot_note: Some("pending".into()),
+            notes: vec!["Frame generation needs an upscaler.\tDLSS, FSR or DittoSR.".into()],
+            foot_note: Some("Some changes take effect at the next start.".into()),
             pad: false,
             ask_reset,
             see: 20,
@@ -1793,8 +1865,8 @@ mod tests {
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
-                reset_title: "RESET?".into(),
-                reset_text: "text".into(),
+                reset_title: "RESET THIS TAB?".into(),
+                reset_text: "Every option of the tab goes back to its default.".into(),
                 yes: "YES".into(),
                 no: "NO".into(),
             },
@@ -1818,11 +1890,18 @@ mod tests {
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for p in px {
-            ppm.extend_from_slice(&p[..3]);
+        // The menu, then the reset question over it, beside it (`<path>.reset.ppm`); each over a
+        // grey game so the see-through ground shows as it will.
+        for (ask, out) in [(false, std::path::PathBuf::from(&path)), (true, std::path::PathBuf::from(format!("{}.reset.ppm", path.to_string_lossy())))] {
+            let (w, h, px) = paint(&sample(ask), 1920, 1080).unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in px {
+                let a = f32::from(p[3]) / 255.0;
+                for ch in &p[..3] {
+                    ppm.push((f32::from(*ch) * a + 96.0 * (1.0 - a)).round() as u8);
+                }
+            }
+            std::fs::write(out, ppm).unwrap();
         }
-        std::fs::write(path, ppm).unwrap();
     }
 }
