@@ -73,9 +73,11 @@ pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = matches!(std::env::var("LARP_FORESIGHT").as_deref().map(str::trim), Ok("1" | "on" | "true"));
+        // (What earlier runs learned is read at the first ask in play, once
+        // the cache's folder is surely known: the title creates its first
+        // pipelines, which call this, very early.)
         if on {
             tracing::info!(
-                learned = earlier().len(),
                 "pipelines: ITZBINAR FORESIGHT: the pipelines likely to be asked for next are made ahead, on the workers"
             );
         }
