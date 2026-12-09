@@ -56,13 +56,16 @@ jobs:
       - name: PR #376 PSO blob scoping test (must still pass)
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
-      - name: Build release larp.exe
-        run: cargo build --release -p larp
+      - name: Build release KRD.exe (the ITZBINAR game layer)
+        shell: bash
+        run: |
+          cargo build --release -p larp
+          cp target/release/larp.exe target/release/KRD.exe
 
-      - name: Upload larp.exe
+      - name: Upload KRD.exe
         uses: actions/upload-artifact@v4
         with:
-          name: larp-itzbinar-${{ github.sha }}
-          path: target/release/larp.exe
+          name: KRD-${{ github.sha }}
+          path: target/release/KRD.exe
           retention-days: 30
           if-no-files-found: error

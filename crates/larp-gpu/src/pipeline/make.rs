@@ -2327,7 +2327,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: "ITZBINAR EDITION".into(), tone: Tone::Rgb([170, 120, 255]) },
-                    Span { column: COLUMNS.saturating_sub(4), text: "larp".into(), tone: Tone::Dim },
+                    Span { column: COLUMNS.saturating_sub(4), text: "KRD".into(), tone: Tone::Dim },
                 ],
             },
             Row {
