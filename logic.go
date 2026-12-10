@@ -22,7 +22,7 @@ import (
 const (
 	Brand    = "itzbinar"
 	Edition  = "ITZBINAR"
-	Version  = "5.2"
+	Version  = "6.0"
 	TitleExe = "game_scarlett_master.exe"
 
 	ownBudgetX = 6236 // the game's own stream budget as a Series X, MB
