@@ -342,6 +342,30 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // ITZBINAR: Q and R for a player on a controller (`gameinput::pad_keys`).
+    {
+        use super::gameinput::pad_keys::{self, Key};
+        // SAFETY: plain key state queries on the window's thread.
+        let modifier = unsafe {
+            [0x10, 0x11, 0x12].iter().any(|&vk| windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) < 0)
+        };
+        let blocked = modifier || crate::settings::is_open() || super::gameinput::mouse::rebind_capturing();
+        match pad_keys::message(message, wparam, lparam, blocked) {
+            Some(Key::Window) => {
+                let to = !larp_gpu::is_borderless();
+                larp_gpu::set_borderless(to);
+                tracing::info!(borderless = to, "window: Q on the keyboard while playing with a controller");
+                return 0;
+            }
+            Some(Key::Quit) => {
+                tracing::info!("title: R on the keyboard while playing with a controller ends the game");
+                end_title("R pressed while playing with a controller", Box::new(|| {}));
+                return 0;
+            }
+            Some(Key::Swallow) => return 0,
+            None => {}
+        }
+    }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }

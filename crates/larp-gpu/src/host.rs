@@ -18336,6 +18336,12 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// Whether the shown window is the borderless one over its monitor (Alt+Enter's, the menu's or
+/// the start's switch made it so).
+pub fn is_borderless() -> bool {
+    WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {

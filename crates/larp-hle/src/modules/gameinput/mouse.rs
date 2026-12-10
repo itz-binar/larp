@@ -74,6 +74,11 @@ static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the F10 menu waits for a key to bind (a key pressed then is the menu's).
+pub(crate) fn rebind_capturing() -> bool {
+    REBIND_CAPTURING.load(Ordering::Relaxed)
+}
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);

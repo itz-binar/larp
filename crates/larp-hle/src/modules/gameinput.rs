@@ -262,6 +262,7 @@ impl PadActivity {
 
     fn observe(&self, slot: usize, pad: &PadState, now: u64) {
         if pad.pressed() {
+            pad_keys::PAD_AT.store(now.max(1), Ordering::Relaxed);
             self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
         }
     }
@@ -279,6 +280,139 @@ impl PadActivity {
 }
 
 static ACTIVITY: PadActivity = PadActivity::new();
+
+/// ITZBINAR: two keyboard keys for a player on a controller. While the last thing used was a pad
+/// (a button, a trigger or a stick), Q switches the game's window between borderless over the
+/// monitor and a window, and R ends the game as the window's close button does. The moment the
+/// keyboard (any other key) or the mouse (a button, the wheel) is used, Q and R are the game's
+/// again. Neither works with Ctrl, Alt or Shift held, in the F10 menu or while it waits for a key.
+/// `LARP_PAD_KEYS=0` turns them off.
+pub(crate) mod pad_keys {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// When a pad was last used, and the keyboard or mouse ([`super::now`], 0: never).
+    pub(super) static PAD_AT: AtomicU64 = AtomicU64::new(0);
+    static KBM_AT: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) const VK_Q: usize = 0x51;
+    pub(crate) const VK_R: usize = 0x52;
+
+    /// What a key message is to the controller player's keys.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Key {
+        /// Q pressed: switch the window.
+        Window,
+        /// R pressed: end the game.
+        Quit,
+        /// The rest of Q's or R's messages (repeat, release, character): kept from the game.
+        Swallow,
+    }
+
+    fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !matches!(std::env::var("LARP_PAD_KEYS").as_deref().map(str::trim), Ok("0" | "off" | "false")))
+    }
+
+    /// Whether the player is on a controller: a pad used, and after the keyboard and mouse.
+    pub(crate) fn pad_in_use() -> bool {
+        decide_pad(PAD_AT.load(Ordering::Relaxed), KBM_AT.load(Ordering::Relaxed))
+    }
+
+    fn decide_pad(pad: u64, kbm: u64) -> bool {
+        pad != 0 && pad > kbm
+    }
+
+    /// The keyboard or the mouse was used.
+    pub(crate) fn kbm_used() {
+        KBM_AT.store(super::now().max(1), Ordering::Relaxed);
+    }
+
+    /// Whether a held key the game polls is one of these two while they work (kept from it).
+    pub(crate) fn hides(vk: u8) -> bool {
+        enabled() && (usize::from(vk) == VK_Q || usize::from(vk) == VK_R) && pad_in_use()
+    }
+
+    /// One window message: what it is to these keys (None: the game's). `blocked`: a modifier
+    /// held, the F10 menu open or waiting for a key. Keys and mouse buttons count as the
+    /// keyboard and mouse being used.
+    pub(crate) fn message(message: u32, wparam: usize, lparam: isize, blocked: bool) -> Option<Key> {
+        if !enabled() {
+            return None;
+        }
+        decide(message, wparam, lparam, blocked, pad_in_use(), kbm_used)
+    }
+
+    pub(crate) fn decide(
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        blocked: bool,
+        pad: bool,
+        mut kbm: impl FnMut(),
+    ) -> Option<Key> {
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        const WM_CHAR: u32 = 0x0102;
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_RBUTTONDOWN: u32 = 0x0204;
+        const WM_MBUTTONDOWN: u32 = 0x0207;
+        const WM_MOUSEWHEEL: u32 = 0x020A;
+        const WM_XBUTTONDOWN: u32 = 0x020B;
+        let ours = wparam == VK_Q || wparam == VK_R;
+        match message {
+            WM_KEYDOWN if ours && pad && !blocked => {
+                if lparam & (1 << 30) != 0 {
+                    Some(Key::Swallow)
+                } else if wparam == VK_Q {
+                    Some(Key::Window)
+                } else {
+                    Some(Key::Quit)
+                }
+            }
+            WM_KEYUP if ours && pad && !blocked => Some(Key::Swallow),
+            WM_CHAR if pad && !blocked && matches!(wparam as u8, b'q' | b'Q' | b'r' | b'R') => Some(Key::Swallow),
+            WM_KEYDOWN => {
+                kbm();
+                None
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_XBUTTONDOWN => {
+                kbm();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pad_keys_work_only_for_a_controller_player() {
+            const DOWN: u32 = 0x0100;
+            const UP: u32 = 0x0101;
+            const CHAR: u32 = 0x0102;
+            let mut used = 0;
+            // On the pad: Q switches the window, R quits, their repeats, releases and characters are kept.
+            assert_eq!(decide(DOWN, VK_Q, 0, false, true, || used += 1), Some(Key::Window));
+            assert_eq!(decide(DOWN, VK_R, 0, false, true, || used += 1), Some(Key::Quit));
+            assert_eq!(decide(DOWN, VK_Q, 1 << 30, false, true, || used += 1), Some(Key::Swallow));
+            assert_eq!(decide(UP, VK_R, 0, false, true, || used += 1), Some(Key::Swallow));
+            assert_eq!(decide(CHAR, b'q' as usize, 0, false, true, || used += 1), Some(Key::Swallow));
+            assert_eq!(used, 0, "Q and R on the pad are not the keyboard being used");
+            // On the keyboard and mouse, or blocked: the game's; another key or a click counts.
+            assert_eq!(decide(DOWN, VK_Q, 0, false, false, || used += 1), None);
+            assert_eq!(decide(DOWN, VK_R, 0, true, true, || used += 1), None);
+            assert_eq!(decide(DOWN, 0x57 /* W */, 0, false, true, || used += 1), None);
+            assert_eq!(decide(0x0201, 0, 0, false, true, || used += 1), None);
+            assert_eq!(used, 4);
+            // Mouse moves and the rest are nothing.
+            assert_eq!(decide(0x0200, 0, 0, false, true, || used += 1), None);
+            assert_eq!(used, 4);
+            assert!(!decide_pad(0, 0) && decide_pad(10, 5) && !decide_pad(10, 12));
+        }
+    }
+}
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
@@ -1871,11 +2005,17 @@ mod host {
             return Vec::new();
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
+        let held: Vec<u8> = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+            // Q and R while a controller player uses them (`pad_keys`) are not the game's.
+            .filter(|&vk| !super::pad_keys::hides(vk))
+            .collect();
+        if !held.is_empty() {
+            super::pad_keys::kbm_used();
+        }
+        key_states(held.into_iter())
     }
 
     #[cfg(test)]

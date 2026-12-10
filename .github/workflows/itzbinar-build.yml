@@ -36,6 +36,9 @@ jobs:
       - name: Text probe tests (finds the game's text, read-only)
         run: cargo test -p larp-hle --lib textprobe
 
+      - name: Controller keys tests (Q window, R quit)
+        run: cargo test -p larp-hle --lib pad_keys
+
       - name: Menu pictures (F10), as PNG in the log for a look without a download
         shell: bash
         env:
