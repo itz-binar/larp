@@ -1,0 +1,41 @@
+name: ITZBINAR launcher (native window)
+
+on:
+  push:
+    branches: [itzbinar-launcher]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Windows build, tests, window screenshots
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Tests
+        run: go test ./...
+      - name: Build ITZBINAR.exe (windows program, no console)
+        shell: bash
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H windowsgui" -o out/ITZBINAR/ITZBINAR.exe .
+          mkdir -p out/ITZBINAR/bin
+          (cd tools/dummy && go build -o ../../out/ITZBINAR/bin/KRD.exe .)
+      - name: Screenshots of every page (English and Kurdish)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath out\ITZBINAR\ITZBINAR.exe -ArgumentList '--screenshots', "$PWD\shots" -PassThru -Wait
+          "exit $($p.ExitCode)"
+          Get-ChildItem shots
+      - name: Pictures into the log
+        shell: bash
+        run: |
+          pip install --quiet pillow
+          args=()
+          for f in shots/*.png; do n=$(basename "$f" .png); args+=("$f" "SHOT-$n"); done
+          python .github/scripts/png_to_log.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ITZBINAR-${{ github.sha }}
+          path: out/ITZBINAR/ITZBINAR.exe
