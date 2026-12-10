@@ -653,12 +653,23 @@ func (q *pnt) text(s string, x, y, w, h int, font uintptr, c uint32, align int, 
 	if s == "" || w <= 0 {
 		return
 	}
+	// Only text with Arabic-script letters reads right to left (numbers, units, names stay in order).
+	ltrText = ltrText || !hasArabic(s)
 	rc := q.rect(x, y, w, h)
 	pSelectObject.Call(q.dc, font)
 	pSetTextColor.Call(q.dc, colorref(c))
 	pSetBkMode.Call(q.dc, 1)
 	b := syscall.StringToUTF16(s)
 	pDrawTextW.Call(q.dc, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)-1), uintptr(unsafe.Pointer(&rc)), q.dtFlags(align, wrap, ltrText))
+}
+
+func hasArabic(s string) bool {
+	for _, r := range s {
+		if r >= 0x0600 && r <= 0x06FF || r >= 0x0750 && r <= 0x077F || r >= 0xFB50 && r <= 0xFEFF {
+			return true
+		}
+	}
+	return false
 }
 
 // measure gives the size s takes: one line, or wrapped to w.
@@ -675,7 +686,7 @@ func (q *pnt) measure(s string, font uintptr, w int, wrap bool) (int, int) {
 	} else {
 		f |= dtSingleLine
 	}
-	if q.rtl {
+	if q.rtl && hasArabic(s) {
 		f |= dtRTLReading
 	}
 	pDrawTextW.Call(q.dc, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)-1), uintptr(unsafe.Pointer(&rc)), f)
@@ -943,6 +954,14 @@ func (u *ui) frame(mem uintptr) {
 	u.maxScr = max(0, height+u.px(64)-ch)
 	if u.scroll > u.maxScr {
 		u.scroll = u.maxScr
+		pPostMessageW.Call(u.hwnd, wmRefresh, 0, 0)
+	}
+	if u.maxScr > 0 {
+		// A thin bar at the page's end edge: where in the page the view is.
+		track := ch - u.px(24)
+		thumb := max(u.px(40), track*ch/(ch+u.maxScr))
+		ty := cy + u.px(12) + (track-thumb)*u.scroll/max(1, u.maxScr)
+		q.box(u.w-u.px(10), ty, u.px(5), thumb, u.px(3), argb(70, 120, 160, 255), argb(70, 120, 160, 255), true, 0)
 	}
 	u.drawToasts(q)
 }
@@ -1137,9 +1156,9 @@ func (u *ui) pageHome(q *pnt, s *uiSnap, x, y, w int) int {
 	y0 := y
 	px := u.px
 	// The hero.
-	heroH := px(262)
+	heroH := px(290)
 	if s.Run != nil {
-		heroH = px(286)
+		heroH = px(300)
 	}
 	q.box(x, y, w, heroH, px(22), argb(255, 14, 26, 48), argb(255, 24, 18, 52), false, kLine2)
 	q.flag(x+w-px(28)-px(54), y+px(26), px(54))
