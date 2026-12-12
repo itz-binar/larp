@@ -302,7 +302,7 @@ struct Settings {
     bool experimental = true;   // allow features built on unverified natives
     bool cleanMode = false;     // clean recording: hide all Kerosene drawing and notifications
     bool showHints = true;      // footer key hints
-    bool pricedown = true;      // page titles in Pricedown (Kerosene\pricedown letter images)
+    bool pricedown = false;      // page titles in Pricedown (Kerosene\pricedown letter images)
     std::string language = "en-US";  // locale file selected for the next plugin reload
     bool newTags = true;        // NEW tags on what's new in this version (0.11.0)
     int versionState = 0;       // the update check's answer (updates.cpp, not saved): 0 unknown, 1 up to date, 2 outdated

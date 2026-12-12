@@ -261,6 +261,8 @@ void load() {
     }
     ui::Settings& s = ui::settings;
     s.language = i18n::language();
+    // Right-to-left languages: the menu starts on the right, where those readers look first.
+    if (ini.get("menu_x", "").empty() && (s.language == "ckb-IQ" || s.language == "ar-SA")) s.x = 0.72f;
     s.x = std::max(0.f, std::min(0.75f, ini.getf("menu_x", s.x)));
     s.y = std::max(0.f, std::min(0.40f, ini.getf("menu_y", s.y)));
     s.width = std::max(0.20f, std::min(0.34f, ini.getf("menu_width", s.width)));
