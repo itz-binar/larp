@@ -2331,7 +2331,8 @@ void drawMenu() {
         rect(x, y + PY(8), PX(3), th::TitleH - PY(16), acc2);
     }
     float tcy = y + th::TitleH * 0.5f;
-    int tt = g_look.pageTitles ? titleTex(m) : -1;
+    const bool english = i18n::language().empty() || i18n::language() == "en-US";  // the stylised title images are English only
+    int tt = g_look.pageTitles && english ? titleTex(m) : -1;
     if (tt >= 0) {
         float h = th::TitleH * 0.66f, tw = h * th::TitleAspect * (g_winH / g_winW);
         drawImage(tt, SnapX(x + th::PadX), SnapY(tcy - h * 0.5f), tw, h, g_alpha);
