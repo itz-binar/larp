@@ -3,6 +3,8 @@ on:
   push:
     branches: [itzbinar-menu]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -22,3 +24,11 @@ jobs:
         with:
           name: Kerosene-asi-${{ github.sha }}
           path: build/Kerosene.asi
+      - name: Keep the build on the built branch (so it can be fetched with git)
+        shell: bash
+        run: |
+          mkdir /tmp/out && cp build/Kerosene.asi /tmp/out/
+          cd /tmp/out && git init -q && git checkout -q -b built
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com add Kerosene.asi
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "Kerosene.asi from ${{ github.sha }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" built:itzbinar-menu-built
